@@ -291,7 +291,7 @@ function prepareVoiceAssets(runtimeManager, modelManager) {
 
 // Runtime-only App bytes stay in the authenticated bundle. Only model data is
 // copied into the existing app-root snapshot transaction; this is not an install.
-function prepareHybridVoiceAssets(nativeRuntime, modelManager, {sttModelId = null} = {}) {
+function prepareHybridVoiceAssets(nativeRuntime, modelManager, {sttModelId = null, omitTts = false} = {}) {
   const {randomBytes} = require('node:crypto');
   const {canonicalInventory, verifyInventory, ASSET_LIMITS} = require('./tree-integrity.cjs');
   const {artifactIdentity} = require('./runtime-manifest.cjs');
@@ -319,7 +319,14 @@ function prepareHybridVoiceAssets(nativeRuntime, modelManager, {sttModelId = nul
       modelAuthority.digest !== manifestDigest(manifest)) throw new Error('HYBRID_MODEL_MANIFEST_MISMATCH');
   // Only the selected STT choice (or the trust default) plus the TTS bindings are
   // snapshotted; other allowed STT packs are never copied or exposed to the child.
-  const bindings = require('./bundled-voice-assets.cjs').resolveEffectiveBindings(runtimeSource.trust, sttModelId);
+  let bindings = require('./bundled-voice-assets.cjs').resolveEffectiveBindings(runtimeSource.trust, sttModelId);
+  // Speech recognition without the optional synthesis pack (macOS only): bind and
+  // snapshot ONLY the recognition role. The synthesis roles are dropped from the
+  // bindings, so their model is never copied and no path to it reaches the child.
+  if (omitTts) {
+    if (key !== 'darwin-arm64') throw new Error('OPTIONAL_TTS_UNSUPPORTED_PLATFORM');
+    bindings = Object.freeze({sttRoot: bindings.sttRoot});
+  }
   for (const [role, binding] of Object.entries(bindings)) {
     const artifact = manifest.models[binding.modelId]?.artifacts[key];
     if (!artifact || artifact.transport !== 'raw-files') throw new Error(`MODEL_BINDING_MISMATCH:${role}`);
@@ -334,7 +341,8 @@ function prepareHybridVoiceAssets(nativeRuntime, modelManager, {sttModelId = nul
   const root = path.join(coordinator.appRoot, 'runtime', 'snapshots', `s-${randomBytes(32).toString('hex')}`);
   const payload = path.join(root, 'payload'), tempRoot = path.join(root, 'temp'), cacheRoot = path.join(root, 'cache');
   const owner = {}, controller = new AbortController();
-  const trustedVoice = Object.freeze({...profile.enums, ...Object.fromEntries(Object.entries(profile.paths).map(([key, role]) => {
+  const trustedVoice = Object.freeze({...profile.enums, ...Object.fromEntries(Object.entries(profile.paths)
+    .filter(([, role]) => Object.hasOwn(bindings, role)).map(([key, role]) => {
     const binding = bindings[role];
     return [key, path.join(payload, 'models', binding.modelId, binding.path || '')];
   }))});

@@ -71,6 +71,32 @@ class RuntimeCapabilitiesTest(unittest.TestCase):
         self.assertEqual(result["selectedTts"], "kokoro-onnx")
         self.assertTrue(result["ready"])
 
+    def test_recognition_ready_without_the_optional_synthesis_pack(self):
+        result = server.health_capabilities("darwin", "arm64", availability={"mlx-whisper": True})
+
+        self.assertEqual(result["selectedStt"], "mlx-whisper")
+        self.assertIsNone(result["selectedTts"])
+        self.assertIs(result["sttReady"], True)
+        self.assertIs(result["ttsReady"], False)
+        self.assertIs(result["ready"], False)
+
+    def test_nothing_ready_when_no_backend_is_available(self):
+        result = server.health_capabilities("darwin", "arm64", availability={})
+
+        self.assertIs(result["sttReady"], False)
+        self.assertIs(result["ttsReady"], False)
+        self.assertIs(result["ready"], False)
+
+    def test_fully_ready_reports_both_flags(self):
+        result = server.health_capabilities("darwin", "arm64", availability={
+            "mlx-whisper": True,
+            "kokoro-python": True,
+        })
+
+        self.assertIs(result["sttReady"], True)
+        self.assertIs(result["ttsReady"], True)
+        self.assertIs(result["ready"], True)
+
     def test_health_payload_matches_declared_schema_fields(self):
         result = server.health_capabilities("darwin", "arm64", availability={
             "mlx-whisper": True,

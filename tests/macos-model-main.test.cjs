@@ -15,7 +15,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 // model download, renderer or native authority is claimed by these unit tests.
 function harness(options = {}) {
   const handlers = new Map(), dialogs = [], installs = [], cancellations = [], statusCalls = [];
-  const trace = { prepared: 0, hybrid: 0, legacy: 0, clients: [], catalogReads: 0, catalogHosts: [] };
+  const trace = { prepared: 0, hybrid: 0, hybridArgs: [], legacy: 0, clients: [], catalogReads: 0, catalogHosts: [] };
   const nativeRuntime = Object.freeze({ command: '/fixture/App/voice-assets/runtime/bin/voice-runtime' });
   const lease = { command: nativeRuntime.command, tempRoot: '/fixture/private/temp', cacheRoot: '/fixture/private/cache',
     trustedVoice: { VOICE_TTS_BACKEND: 'kokoro-onnx', VOICE_KOKORO_EXECUTION_PROVIDER: 'cpu',
@@ -61,7 +61,7 @@ function harness(options = {}) {
     dialog: { showMessageBox: config => { dialogs.push(config); return options.consent ? options.consent(config) : Promise.resolve({ response: 1 }); }, showErrorBox() {} },
   };
   const trust = options.trust === undefined ? { schemaVersion: 2, mode: 'runtime-only', runtimeProfile: 'macos-mlx-kokoro-v1',
-    modelBindings: { sttRoot: {modelId:id}, onnxModel: {modelId:id}, onnxVoices: {modelId:id} } } : options.trust;
+    modelBindings: { sttRoot: {modelId:id}, onnxModel: {modelId: options.ttsId || id}, onnxVoices: {modelId: options.ttsId || id} } } : options.trust;
   const context = vm.createContext({
     require: name => name === 'electron' ? electron
       : options.bootstrap && name === './runtime-manager.cjs' ? { RuntimeManager: class { constructor() { return runtime; } } }
@@ -70,7 +70,7 @@ function harness(options = {}) {
       : name === './bundled-voice-assets.cjs' ? { ...realRequire(name), loadTrust: () => trust,
         ...(options.hybrid ? { prepareBundledRuntimeAssets: async () => { trace.prepared++; return nativeRuntime; }, authenticatedBundledRuntimeSource: source => source === nativeRuntime ? { authority: 'COMPILED_ROOT' } : null } : {}) }
       : options.hybrid && name === './managed-asset-lease.cjs' ? { ...realRequire(name),
-        prepareHybridVoiceAssets: (source, manager) => { assert.equal(source, nativeRuntime); assert.equal(manager, models); trace.hybrid++; return lease; },
+        prepareHybridVoiceAssets: (source, manager, args) => { assert.equal(source, nativeRuntime); assert.equal(manager, models); trace.hybrid++; trace.hybridArgs.push(args); return lease; },
         bindClientAssets: () => ({ beforeSpawn: async () => true, retire() {}, release: async () => {} }) }
       : options.hybrid && name === './sidecar-client.cjs' ? { SidecarClient: MemoryClient }
       : name === './speech-model-selection.cjs' ? {
@@ -164,6 +164,43 @@ test('missing models do not spawn a speech process or start an implicit download
   assert.equal(h.installs.length, 0);
   assert.equal(h.dialogs.length, 0);
   assert.equal(h.api.overview().runtime.state, 'embedded');
+});
+
+// Optional synthesis pack: on macOS recognition launches without it; elsewhere it stays required.
+test('macOS: recognition launches without the synthesis pack and binds recognition only', async () => {
+  const h = harness({ hybrid: true, ttsId: 'fixture-kokoro' });
+  h.api.cache(h.id, { state: 'installed' });
+  h.api.cache('fixture-kokoro', { state: 'missing' });
+  await h.api.launchPackagedRuntime();
+  assert.equal(h.trace.hybrid, 1);
+  assert.equal(h.trace.hybridArgs[0].omitTts, true);
+  assert.equal(h.trace.clients.length, 1);
+  assert.equal(h.installs.length, 0, 'no implicit download of the missing synthesis pack');
+  assert.equal(h.api.overview().models.find(item => item.modelId === h.id)?.state, 'active');
+});
+
+test('macOS: with both packs installed the launch is the full one (omitTts stays false)', async () => {
+  const h = harness({ hybrid: true, ttsId: 'fixture-kokoro' });
+  h.api.cache(h.id, { state: 'installed' });
+  h.api.cache('fixture-kokoro', { state: 'installed' });
+  await h.api.launchPackagedRuntime();
+  assert.equal(h.trace.hybridArgs[0].omitTts, false);
+});
+
+test('macOS: a missing recognition pack still refuses to launch, even when the synthesis pack is installed', async () => {
+  const h = harness({ hybrid: true, ttsId: 'fixture-kokoro' });
+  h.api.cache('fixture-kokoro', { state: 'installed' });
+  await assert.rejects(h.api.launchPackagedRuntime(), /NATIVE_MODELS_NOT_INSTALLED/);
+  assert.equal(h.trace.hybrid, 0);
+  assert.equal(h.trace.clients.length, 0);
+});
+
+test('non-macOS: the synthesis pack stays required (optional synthesis is macOS only)', async () => {
+  const h = harness({ hybrid: true, ttsId: 'fixture-kokoro', platform: 'win32' });
+  h.api.cache(h.id, { state: 'installed' });
+  h.api.cache('fixture-kokoro', { state: 'missing' });
+  await assert.rejects(h.api.launchPackagedRuntime(), /NATIVE_MODELS_NOT_INSTALLED/);
+  assert.equal(h.trace.hybrid, 0);
 });
 
 test('Main registers model overview and action-specific cancellation through trusted IPC', () => {

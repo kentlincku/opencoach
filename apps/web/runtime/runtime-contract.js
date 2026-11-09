@@ -10,7 +10,7 @@
   const SUPPORTED_EXECUTION_PROVIDERS = new Set(['CPUExecutionProvider', 'DmlExecutionProvider', 'CUDAExecutionProvider']);
   const CAPABILITY_FIELDS = new Set([
     'protocol', 'platform', 'arch', 'sttBackends', 'ttsBackends',
-    'selectedStt', 'selectedTts', 'ready', 'degradedReason',
+    'selectedStt', 'selectedTts', 'ready', 'sttReady', 'ttsReady', 'degradedReason',
     'fake', 'capabilities', 'whisperModel', 'executionProvider',
   ]);
 
@@ -30,6 +30,8 @@
       selectedStt: null,
       selectedTts: null,
       ready: false,
+      sttReady: false,
+      ttsReady: false,
       degradedReason: reason,
       executionProvider: null,
     });
@@ -50,6 +52,8 @@
       && (typeof raw.selectedStt === 'string' || raw.selectedStt === null)
       && (typeof raw.selectedTts === 'string' || raw.selectedTts === null)
       && typeof raw.ready === 'boolean'
+      && (!Object.hasOwn(raw, 'sttReady') || typeof raw.sttReady === 'boolean')
+      && (!Object.hasOwn(raw, 'ttsReady') || typeof raw.ttsReady === 'boolean')
       && (typeof raw.degradedReason === 'string' || raw.degradedReason === null)
       && (!Object.hasOwn(raw, 'fake') || typeof raw.fake === 'boolean')
       && (!Object.hasOwn(raw, 'capabilities') || isValidBackendList(raw.capabilities))
@@ -82,6 +86,16 @@
       return degradedCapabilities('MISSING_SELECTED_BACKEND', raw);
     }
 
+    // A sidecar that predates per-capability flags reports readiness only as `ready`,
+    // which meant both. Newer ones may be ready for recognition alone.
+    const sttReady = Object.hasOwn(raw, 'sttReady') ? raw.sttReady : raw.ready;
+    const ttsReady = Object.hasOwn(raw, 'ttsReady') ? raw.ttsReady : raw.ready;
+    // A flag can never claim more than the selection supports, and `ready` can never
+    // claim more than the flags: no capability is usable without its selected backend.
+    if ((sttReady && !raw.selectedStt) || (ttsReady && !raw.selectedTts) || (raw.ready && !(sttReady && ttsReady))) {
+      return degradedCapabilities('INCONSISTENT_READINESS', raw);
+    }
+
     return Object.freeze({
       protocol: raw.protocol,
       platform: raw.platform,
@@ -91,6 +105,8 @@
       selectedStt: raw.selectedStt,
       selectedTts: raw.selectedTts,
       ready: raw.ready,
+      sttReady,
+      ttsReady,
       degradedReason: raw.degradedReason,
       executionProvider,
     });

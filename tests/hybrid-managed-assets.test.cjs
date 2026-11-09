@@ -756,3 +756,49 @@ test('model remove refuses while an install or preparation holds the coordinator
   await assert.rejects(f.models.remove('tiny-stt'), /INSTALL_ALREADY_RUNNING/);
   await lease.work;
 });
+
+test('optional TTS: omitTts snapshots only the recognition pack and exposes no synthesis path or env', async t => {
+  const f = await fixture(t);
+  const lease = managed.prepareHybridVoiceAssets(f.nativeRuntime, f.models, {omitTts: true});
+  lease.work.catch(() => {});
+  f.cleanups.push(async () => { lease.cancel(); await lease.release(); });
+  await lease.work;
+  assert.deepEqual(fs.readdirSync(path.join(lease.payload, 'models')), ['tiny-stt'], 'the synthesis pack is never copied');
+  assert.equal(lease.trustedVoice.VOICE_MLX_WHISPER_MODEL, path.join(lease.payload, 'models', 'tiny-stt'));
+  assert.equal(Object.keys(lease.trustedVoice).some(key => key.startsWith('VOICE_KOKORO_ONNX')), false);
+  assert.equal(await lease.verify(), true);
+  const env = launchEnvironment(lease);
+  assert.equal(Object.keys(env).some(key => key.startsWith('VOICE_KOKORO_ONNX')), false);
+  assert.equal(env.VOICE_MLX_WHISPER_MODEL, path.join(lease.payload, 'models', 'tiny-stt'));
+});
+
+test('optional TTS: a synthesis path injected through the parent environment is never inherited', async t => {
+  const f = await fixture(t);
+  const lease = managed.prepareHybridVoiceAssets(f.nativeRuntime, f.models, {omitTts: true});
+  lease.work.catch(() => {});
+  f.cleanups.push(async () => { lease.cancel(); await lease.release(); });
+  await lease.work;
+  const env = require('../apps/desktop/sidecar-environment.cjs').buildPackagedSidecarEnvironment({
+    parent: {...process.env, VOICE_KOKORO_ONNX_MODEL: '/tmp/evil.onnx', VOICE_KOKORO_ONNX_VOICES: '/tmp/evil.bin'},
+    tempRoot: lease.tempRoot, cacheRoot: lease.cacheRoot, trustedVoice: lease.trustedVoice, platform: 'darwin', arch: 'arm64'});
+  assert.equal(Object.keys(env).some(key => key.startsWith('VOICE_KOKORO_ONNX')), false);
+});
+
+test('optional TTS: omitTts keeps the selected STT choice and still refuses an unlisted one', async t => {
+  const f = await fixture(t, {withChoices: true});
+  assert.throws(() => managed.prepareHybridVoiceAssets(f.nativeRuntime, f.models, {sttModelId: 'not-allowed', omitTts: true}),
+    /STT_MODEL_NOT_ALLOWED/);
+  const lease = managed.prepareHybridVoiceAssets(f.nativeRuntime, f.models, {sttModelId: 'tiny-stt-alt', omitTts: true});
+  lease.work.catch(() => {});
+  f.cleanups.push(async () => { lease.cancel(); await lease.release(); });
+  await lease.work;
+  assert.deepEqual(fs.readdirSync(path.join(lease.payload, 'models')), ['tiny-stt-alt']);
+});
+
+test('optional TTS: without omitTts the full snapshot is unchanged (regression)', async t => {
+  const f = await fixture(t);
+  const lease = prepare(t, f);
+  await lease.work;
+  assert.deepEqual(fs.readdirSync(path.join(lease.payload, 'models')).sort(), ['tiny-kokoro', 'tiny-stt']);
+  assert.ok(lease.trustedVoice.VOICE_KOKORO_ONNX_MODEL);
+});

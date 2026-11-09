@@ -84,7 +84,11 @@
     async synthesize(payload) { return this._run('synthesize', payload); }
     async _run(kind, payload) {
       const stt = kind === 'transcribe';
-      const native = !!(this._capabilities.ready && (stt ? this._capabilities.selectedStt : this._capabilities.selectedTts)
+      // Each capability is native only when ITS OWN backend is ready; a missing optional
+      // synthesis pack must not take native recognition down with it. Capabilities that
+      // predate the per-capability flags fall back to `ready` (which then meant both).
+      const kindReady = (stt ? this._capabilities.sttReady : this._capabilities.ttsReady) ?? this._capabilities.ready;
+      const native = !!(kindReady && (stt ? this._capabilities.selectedStt : this._capabilities.selectedTts)
         && typeof this._api[stt ? 'transcribeAudio' : 'synthKokoro'] === 'function');
       const scope = this._scope, record = scope.begin(native);
       try {
