@@ -2571,7 +2571,9 @@ function cleanTextForTTS(text) {
     if (!text) return "";
     const displayCleaned = text
         .replace(/\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{E000}-\u{F8FF}\u{FE00}-\u{FE0F}\u{200D}\u{20E3}]/gu, "")
-        .replace(/\*[^*]*\*/g, "")
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        .replace(/^[ \t]*(?:[-*+\u2022]|\d+[.)])[ \t]+/gm, "")
+        .replace(/\*[^*\n]+\*/g, "")
         .replace(/\[[^\]]*\]/g, "")
         .replace(/[#*_~`^>]/g, "")
         .replace(/\.{2,}/g, ", ")

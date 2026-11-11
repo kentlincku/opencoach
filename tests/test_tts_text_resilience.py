@@ -13,6 +13,18 @@ class CleanerTests(unittest.TestCase):
     def test_word_slash_word_is_read_as_or(self):
         self.assertEqual(clean_text_for_speech('We take Visa/Mastercard and one/two cups.'),
                          'We take Visa or Mastercard and one or two cups.')
+        self.assertEqual(clean_text_for_speech('You can say "good morning" / "hello".'),
+                         'You can say "good morning" or "hello".')
+
+    def test_clock_times_inline_lists_and_symbols(self):
+        self.assertEqual(clean_text_for_speech("It's 3:30 PM right now."), "It's 3 30 PM right now.")
+        self.assertEqual(clean_text_for_speech("I wake up at 7:00 AM or 7:00."), "I wake up at 7 AM or 7 o'clock.")
+        self.assertEqual(clean_text_for_speech("Meet me at 7:05 AM."), "Meet me at 7 oh 5 AM.")
+        self.assertEqual(
+            clean_text_for_speech("Let's practice! 1. First, take a deep breath. 2. Speak slowly."),
+            "Let's practice! First, take a deep breath. Speak slowly.",
+        )
+        self.assertEqual(clean_text_for_speech("You are 100% ready for Q&A."), "You are 100 % ready for Q & A.")
 
     def test_number_ranges_and_ratings(self):
         self.assertEqual(clean_text_for_speech('Reply in 1-2 short sentences.'), 'Reply in 1 to 2 short sentences.')
@@ -53,6 +65,9 @@ class SpeakableTests(unittest.TestCase):
             "Rating 5/5. Great, 'I'll add it. [Missing context] + done - ok",
             "Count $8.50 if latte $5 + muffin $",
             'That will be $5.50." (2 sentences, short), ok: 1 to 2 lines.',
+            "It's 3:30 PM right now, and I wake up at 7:00 AM.",
+            "Let's practice! 1. First, take a deep breath. 2. Speak slowly.",
+            'You can say "good morning" / "hello" /',
         ]
         for reply in replies:
             out = speakable(clean_text_for_speech(reply))
