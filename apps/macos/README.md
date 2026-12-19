@@ -49,7 +49,7 @@ exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
 
 ## 範圍
 
-Rust v1 已承接輪次有效性、英文過濾與跟讀計分。Swift 仍持有課程狀態及對話歷史。教練編輯、課程匯入匯出、舊資料搬移、外部 LLM、其他 Whisper 尺寸與連續免按鍵收音尚未移植。請保留原版。設計與完整驗收見 [原生架構](../../docs/proposals/native-core-architecture.md)。
+Rust v1 已承接輪次有效性、英文過濾與跟讀計分。Swift 仍持有課程狀態及對話歷史。舊資料搬移與其他 Whisper 尺寸尚未移植。請保留原版。設計與完整驗收見 [原生架構](../../docs/proposals/native-core-architecture.md)。
 
 ## 0.3.0 原生加速預覽版
 
@@ -126,3 +126,20 @@ python3 apps/macos/benchmark-kokoro.py "OpenCoach Native.app/Contents/MacOS/Voic
 4. 在「本機語音與模型」下載、取消、切換或移至垃圾桶。只有內建 Tiny.en Q8 支援 Core ML 和 Metal。其他 INT8 模型各自有固定下載雜湊與檔案清單，啟動前重新核對。下載取消若已進入解壓或校驗階段，會在下次取消檢查時結束。先以內建辨識搭配系統朗讀使用，可免下載模型。
 5. 在「教練、課程與備份」可改教練、調整聲音及編輯或新增課程。匯入原生版 JSON 後可先檢視，套用前驗證版本、教練識別碼、課程、進度關聯、字串和資料量。套用會開始新對話。備份不含錄音、對話、憑證或模型，無法讀取 Electron 的快照。
 6. 原生版不會取代舊版或自動移轉帳號。請先保留原 App。若需要回退，先匯出新版練習資料，再開啟原 App。較早版本不會顯示自訂課程與教練。
+
+## 0.8.0 本機 Qwen4 與數位端到端測試
+
+先啟動自己信任的本機推論服務，再選「Qwen4 本機」。預設使用 Splash 的 8001 埠，亦可手動選 oMLX 的 8000 埠。兩者均限定 127.0.0.1 的 /v1/chat/completions。請確認該埠由自己的服務占用。請求含教練指示、課程目標、最近八則對話和這次回答的文字。語音留在 App 的本機語音管線。App 不啟動伺服器、不保存金鑰、不跟隨轉址。服務失敗或回傳模型不符時停止連續模式，保留輸入供重試。更換服務會重設對話。
+
+Splash 請用 Qwen4-35B-A3B-SC117-UD-Q4_K_M 作為 served-model-name，oMLX 請用 Qwen4-35B-A3B-abliterated-UD-Q4_K_M。亦接受服務回報 SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q4_K_M。名稱核對無法獨立驗證伺服器實際載入的權重。
+
+在包含解壓後 App 與 Kokoro 原始模型封存檔的目錄，啟動上述 Splash 後執行以下指令。最後一個參數必須是尚未存在的目錄。
+
+```sh
+"./OpenCoach Native.app/Contents/MacOS/OpenCoach" --self-test
+"./OpenCoach Native.app/Contents/MacOS/OpenCoach" --e2e-qwen kokoro-int8-multi-lang-v1_0.tbz ./conversation-01
+```
+
+測試會在暫存區安裝並驗證 Kokoro，以兩段合成 WAV 走停頓偵測、內建 Whisper CPU、Qwen4 和 Kokoro 分句，再由 AVAudioEngine 離線輸出。第二輪須回想第一輪的運動。驗收也包含回聽辨識、下一輪收音順序、獨立進度還原與取消。成功才寫入 report.json。保留四個 WAV 供檢查。模型回答有變異，單字命中率只檢查詞彙覆蓋。此測試不開視窗、不開麥克風、不播出聲音，不衡量硬體延遲或實時播放緩衝。
+
+在輸出目錄後加上 `--omlx` 可單獨指定 oMLX。另一次測試可在 Splash 已停止且 8001 埠空置時加上 `--expect-unavailable`，確認生成失敗會保留轉錄、停止連續收音且不播放。此負向測試以結束碼與 PASS 訊息驗收。

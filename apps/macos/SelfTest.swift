@@ -5,6 +5,23 @@ func selfTest(_ data: Catalog) async {
     let suite = "OpenCoach.Test." + UUID().uuidString
     let store = UserDefaults(suiteName: suite)!
     defer { store.removePersistentDomain(forName: suite) }
+    for host in QwenHost.allCases {
+        func accepted(_ model: String, _ reason: String, _ content: String) -> Bool {
+            let response: [String: Any] = ["model": model, "choices": [
+                ["finish_reason": reason, "message": ["role": "assistant", "content": content]]
+            ]]
+            let bytes = try! JSONSerialization.data(withJSONObject: response)
+            return (try? host.validate(bytes)) != nil
+        }
+        precondition(accepted(host.model, "stop", "Hi!"))
+        precondition(accepted(QwenHost.canonical, "stop", "Hi!"))
+        precondition(!accepted("other", "stop", "Hi!"))
+        precondition(!accepted(host.model, "length", "Truncated"))
+        for text in ["  ", "<think>hidden</think>Hi", String(repeating: "x", count: 2401)] {
+            precondition(!accepted(host.model, "stop", text))
+        }
+    }
+    print("PASS: Qwen4 response identity, completion, content and bounds")
     var attempts = 0
     let p = Practice(data, store: store) { instructions, prompt in
         precondition(instructions.contains(data.coaches[1].name))

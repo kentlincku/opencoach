@@ -19,11 +19,12 @@ private func captureTap(_ capture: Capture, _ monitor: InputMonitor?,
 
 @MainActor
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
-    let engines = Engines()
+    let engines: Engines
+    private let digital: DigitalRun?
     private var whisper: VoicePipe
     private var currentEngine = Engine.whisper
     private var currentMode = WhisperMode.original
-    private let kokoro = VoicePipe(.kokoro)
+    private let kokoro: VoicePipe
     private var monitor: InputMonitor?
     private var capture: Capture?
     func warmVoice() {
@@ -34,7 +35,10 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         kokoro.cancel()
     }
     func discardWarmup() { kokoro.releaseIdle() }
-    init(whisper: VoicePipe = VoicePipe(.whisper)) {
+    init(whisper: VoicePipe = VoicePipe(.whisper), digital: DigitalRun? = nil) {
+        self.digital = digital
+        engines = Engines(store: digital?.store ?? .standard)
+        kokoro = VoicePipe(.kokoro, directory: digital?.model)
         self.whisper = whisper
         super.init()
         engines.onChange = { [weak self] engine in
@@ -75,14 +79,20 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             return
         }
         let id = epoch
-        let player = SentencePlayer()
+        let digital = self.digital
+        digital?.beginReply()
+        let player = SentencePlayer(offline: digital != nil)
         playback = player
         let speed = UInt32((coach.rate * 100).rounded())
         stream = KokoroStream(text, synthesize: { [kokoro] part in
             let data = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
             return try NativeAudio.buffer(data)
         }, enqueue: { pcm, lead, played in
-            try player.enqueue(pcm, lead: lead, played: played)
+            if let digital {
+                try digital.render(pcm, through: player, lead: lead, played: played)
+            } else {
+                try player.enqueue(pcm, lead: lead, played: played)
+            }
         }, finished: { [weak self] remaining in
             guard let self, self.epoch == id else { return }
             self.playback?.stop()
@@ -101,6 +111,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func systemPlay(_ text: String, _ coach: Coach) {
+        if let digital { digital.failure = "unexpected system voice fallback"; return }
         let u = AVSpeechUtterance(string: text)
         let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         u.voice = coach.names.lazy.compactMap { name in voices.first { $0.name == name } }.first
@@ -135,6 +146,19 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         let endpoint: () -> Void = { [weak self] in
             guard let self, self.epoch == id else { return }
             self.finish()
+        }
+        if let digital {
+            do {
+                guard let file = try digital.nextInput() else { return }
+                guard let capture = Capture(rate: file.processingFormat.sampleRate), let detector else {
+                    throw VoiceError.invalid
+                }
+                currentMode = .cpu
+                beginCapture(capture)
+                let tap = captureTap(capture, detector, endpoint)
+                try digital.feed(file, into: tap)
+            } catch { fail("數位測試輸入失敗") }
+            return
         }
         Task { [self] in
             let mode = engines.mode
@@ -215,7 +239,8 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func finish() {
-        guard engine != nil else { return }
+        guard engine != nil || (digital != nil && capture != nil) else { return }
+        digital?.mark("endpoint")
         closeInput()
         if let monitor, !monitor.heard { fail("未偵測到說話，請重新錄音或改用文字。"); return }
         timeout?.cancel()
@@ -245,6 +270,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                     let send = received
                     received = nil
                     work = nil
+                    digital?.mark("asr")
                     send?(text, true, nil)
                 } catch {
                     guard epoch == id else { return }

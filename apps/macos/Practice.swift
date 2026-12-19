@@ -61,6 +61,8 @@ enum LocalModel {
 enum Mode: String, CaseIterable {
     case repeatLine = "跟讀練習"
     case chat = "Apple 本機對話"
+    case qwen = "Qwen4 本機"
+    var conversation: Bool { self != .repeatLine }
 }
 
 @MainActor
@@ -95,6 +97,14 @@ final class Practice: ObservableObject {
     @Published var draft = ""
     @Published var warning = ""
     @Published var hasModel = false
+    @Published private(set) var host = QwenHost.splash
+    private(set) var replyModel: String?
+    var usable: Bool { mode != .chat || hasModel }
+    func switchHost(_ host: QwenHost) {
+        guard self.host != host else { return }
+        reset(lesson, coach, .qwen)
+        self.host = host
+    }
     @Published var busy = false
     @Published var readAloud = true {
         didSet { store.set(readAloud, forKey: "readAloud") }
@@ -158,6 +168,7 @@ final class Practice: ObservableObject {
         coach = profile
         store.set(coach.id, forKey: "coach")
         mode = choice
+        replyModel = nil
         target = item.opening_line
         lines = [Line(user: false, text: target)]
         draft = ""
@@ -191,14 +202,14 @@ final class Practice: ObservableObject {
         }
     }
     func shadowReply() {
-        guard !busy, !recording, !playing, mode == .chat else { return }
+        guard !busy, !recording, !playing, mode.conversation else { return }
         let phrase = target
         reset(lesson, coach, .repeatLine)
         target = phrase
         lines = [Line(user: false, text: phrase)]
     }
     func startContinuous() {
-        guard mode == .chat, hasModel, !busy, !playing, !recording else { return }
+        guard mode.conversation, usable, !busy, !playing, !recording else { return }
         readAloud = true
         continuous = true
         record()
@@ -245,10 +256,21 @@ final class Practice: ObservableObject {
         let prompt = history.joined(separator: "\n") + "\nStudent: " + input
         busy = true
         if readAloud { audio.warmVoice() }
-        let infer = generate
+        let apple = generate
+        let selected = mode == .qwen ? host : nil
+        replyModel = nil
         task = Task { [weak self] in
             do {
                 try Task.checkCancellation()
+                var model: String?
+                func infer(_ instructions: String, _ prompt: String) async throws -> String {
+                    if let selected {
+                        let response = try await selected.reply(instructions, prompt)
+                        model = response.model
+                        return response.choices[0].message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return try await apple(instructions, prompt)
+                }
                 var answer = try await infer(instructions, prompt)
                 try Task.checkCancellation()
                 if !coach_v1_english(answer) {
@@ -267,6 +289,7 @@ final class Practice: ObservableObject {
                 self.draft = ""
                 if self.lines.count >= 201 { self.lines.removeFirst(2) }
                 self.lines += [user, Line(user: false, text: answer)]
+                self.replyModel = model
                 self.target = answer
                 if self.readAloud { self.play(answer, reply: true) }
             } catch {
@@ -275,7 +298,7 @@ final class Practice: ObservableObject {
                 self.task = nil
                 self.continuous = false
                 self.audio.discardWarmup()
-                self.warning = "本機模型未能回答。請確認 Apple Intelligence 可用，或切換至跟讀練習。"
+                self.warning = selected.map { "Qwen4 回覆失敗，請確認 \($0.rawValue) 已載入指定模型。未切換到其他服務。" } ?? "本機模型未能回答。請確認 Apple Intelligence 可用，或切換至跟讀練習。"
             }
         }
     }

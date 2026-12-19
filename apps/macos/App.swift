@@ -3,11 +3,13 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
-        if CommandLine.arguments.contains("--check-stream") || CommandLine.arguments.contains("--check-voice") || CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
+        if CommandLine.arguments.contains("--e2e-qwen") || CommandLine.arguments.contains("--check-stream") || CommandLine.arguments.contains("--check-voice") || CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
             Task { @MainActor in
                 do {
                     let data = try Catalog.load()
-                    if CommandLine.arguments.contains("--check-stream") {
+                    if CommandLine.arguments.contains("--e2e-qwen") {
+                        try await checkQwen(data)
+                    } else if CommandLine.arguments.contains("--check-stream") {
                         try await checkStreaming()
                     } else if CommandLine.arguments.contains("--check-voice") {
                         try await checkVoice(data)
@@ -111,9 +113,17 @@ struct PracticeView: View {
                 HStack {
                     Picker("練習方式", selection: Binding(get: { p.mode }, set: { p.reset(p.lesson, p.coach, $0) })) {
                         ForEach(Mode.allCases, id: \.self) { Text($0.rawValue) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 320)
+                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 390)
                     Spacer()
                     Button("重新開始") { p.reset(p.lesson, p.coach, p.mode) }
+                }
+                if p.mode == .qwen {
+                    HStack {
+                        Picker("本機服務", selection: Binding(get: { p.host }, set: { p.switchHost($0) })) {
+                            ForEach(QwenHost.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.fixedSize()
+                        Text("僅傳文字至 127.0.0.1").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Text(p.lesson.title).font(.title.bold())
                 Text(p.lesson.objectives.joined(separator: "  ·  ")).foregroundStyle(.secondary)
@@ -144,7 +154,7 @@ struct PracticeView: View {
                     HStack {
                         Toggle("停頓 1.2 秒後送出", isOn: $p.autoFinish)
                         Spacer()
-                        if p.mode == .chat {
+                        if p.mode.conversation {
                             Button("開始連續對話") { p.startContinuous() }.disabled(!usable)
                                 .help("開啟麥克風，教練朗讀完畢後自動開始下一輪。按 Esc 停止。")
                         }
@@ -158,10 +168,10 @@ struct PracticeView: View {
                 HStack {
                     Button { p.play(p.target) } label: { Label("聽示範", systemImage: "speaker.wave.2") }
                         .disabled(p.busy || p.recording)
-                    if p.mode == .chat && p.lines.count > 1 {
+                    if p.mode.conversation && p.lines.count > 1 {
                         Button("跟讀回覆") { p.shadowReply() }.disabled(p.busy || p.recording || p.playing)
                     }
-                    if p.mode == .chat { Toggle("自動朗讀", isOn: $p.readAloud).disabled(p.busy || p.recording || p.playing || p.continuous) }
+                    if p.mode.conversation { Toggle("自動朗讀", isOn: $p.readAloud).disabled(p.busy || p.recording || p.playing || p.continuous) }
                     Spacer()
                     Button(p.done.contains(p.lesson.id) ? "已完成" : "完成本課") { p.complete() }
                         .disabled(!p.canComplete || p.done.contains(p.lesson.id) || p.busy || p.recording)
@@ -170,13 +180,13 @@ struct PracticeView: View {
                     Button { p.record() } label: {
                         Label(p.recording ? "結束錄音" : "錄音", systemImage: p.recording ? "stop.fill" : "mic.fill")
                     }.disabled(p.busy || !usable)
-                    TextField(p.mode == .chat ? "用英文回覆…" : "跟讀教練的句子，或在此輸入…", text: $p.draft)
+                    TextField(p.mode.conversation ? "用英文回覆…" : "跟讀教練的句子，或在此輸入…", text: $p.draft)
                         .textFieldStyle(.roundedBorder).onSubmit { p.submit() }
                         .disabled(p.busy || p.recording || !usable)
                     if p.busy || p.playing || p.recording {
                         Button("取消") { p.stop() }.keyboardShortcut(.cancelAction)
                     } else {
-                        Button(p.mode == .chat ? "送出" : "比對") { p.submit() }
+                        Button(p.mode.conversation ? "送出" : "比對") { p.submit() }
                             .disabled(p.draft.isEmpty || !usable).buttonStyle(.borderedProminent)
                     }
                 }.controlSize(.large)
@@ -188,7 +198,7 @@ struct PracticeView: View {
             p.hasModel = LocalModel.available
         }
     }
-    private var usable: Bool { p.mode == .repeatLine || p.hasModel }
+    private var usable: Bool { p.usable }
 }
 
 struct EnginePanel: View {
