@@ -138,7 +138,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         let id = epoch
         let digital = self.digital
         digital?.beginReply()
-        let player = SentencePlayer(offline: digital != nil)
+        let player = digital == nil ? SentencePlayer() : nil
         playback = player
         let speed = UInt32((coach.rate * 100).rounded())
         var jobs = [Task<Data, Error>]()
@@ -176,8 +176,9 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             return audio
         }, enqueue: { pcm, lead, played in
             if let digital {
-                try digital.render(pcm, through: player, lead: lead, played: played)
+                try digital.render(pcm, lead: lead, played: played)
             } else {
+                guard let player else { throw VoiceError.failed }
                 try player.enqueue(pcm, lead: lead, played: played)
             }
         }, finished: { [weak self] remaining in

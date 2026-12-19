@@ -104,7 +104,6 @@ final class Practice: ObservableObject {
     @Published private(set) var host = QwenHost.splash
     private(set) var replyModel: String?
     var useStreaming = true
-    var eagerBoundaries = true
     var qwenTemperature = 0.2
     var usable: Bool { mode != .chat || hasModel }
     func switchHost(_ host: QwenHost) {
@@ -266,7 +265,6 @@ final class Practice: ObservableObject {
         let apple = generate
         let selected = mode == .qwen ? host : nil
         let temperature = qwenTemperature
-        let eager = eagerBoundaries
         let token = cycle
         var offer: (@MainActor @Sendable (String) -> Void)?
         if useStreaming, selected == .splash, readAloud, audio.engines.active.contains(.kokoro) {
@@ -283,7 +281,7 @@ final class Practice: ObservableObject {
                 var model: String?
                 func infer(_ instructions: String, _ prompt: String) async throws -> String {
                     if let selected {
-                        let response = try await selected.reply(instructions, prompt, temperature: temperature, eager: eager, preview: preview)
+                        let response = try await selected.reply(instructions, prompt, temperature: temperature, preview: preview)
                         model = response.model
                         return response.choices[0].message.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     }

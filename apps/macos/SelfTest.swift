@@ -48,8 +48,8 @@ func selfTest(_ data: Catalog) async {
         precondition((try? replay(invalid)) == nil)
     }
     print("PASS: streamed boundaries, identity, truncation, completion and split think tags")
-    precondition(SpeechSegments.confirmed("Really?", after: 0) == "Really?")
-    precondition(SpeechSegments.confirmed("Really?", after: 0, eager: false) == nil)
+    precondition(SpeechSegments.confirmed("Really? I", after: 0) == "Really?")
+    precondition(SpeechSegments.confirmed("Really?", after: 0) == nil)
     precondition(SpeechSegments.confirmed("Dr.", after: 0) == nil)
     let cache = VoiceCache(limit: 8)
     let a = VoiceCache.Key("Hello!", 3, 100)
@@ -70,7 +70,7 @@ func selfTest(_ data: Catalog) async {
     cache.insert(pcm, for: a, generation: 0)
     cache.insert(Data(count: 9), for: a, generation: cache.generation)
     precondition(cache.bytes == 0)
-    print("PASS: early punctuation, voice cache identity, LRU, pressure, stale writes and size cap")
+    print("PASS: sentence confirmation, voice cache identity, LRU, pressure, stale writes and size cap")
     var attempts = 0
     let p = Practice(data, store: store) { instructions, prompt in
         precondition(instructions.contains(data.coaches[1].name))

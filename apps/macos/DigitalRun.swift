@@ -52,7 +52,7 @@ final class DigitalRun {
         originals.append([])
         replies.append(Data())
     }
-    func render(_ pcm: AVAudioPCMBuffer, through player: SentencePlayer, lead: Double,
+    func render(_ pcm: AVAudioPCMBuffer, lead: Double,
                 played: @escaping () -> Void) throws {
         let index = replies.count - 1
         if replies[index].isEmpty {
@@ -62,6 +62,11 @@ final class DigitalRun {
         guard let x = pcm.floatChannelData?[0] else { throw VoiceError.failed }
         let input = Data(bytesNoCopy: x, count: Int(pcm.frameLength)*4, deallocator: .none)
         originals[index].append(Data(SHA256.hash(data: input)))
+        // Manual rendering consumes each segment completely. Reusing a drained
+        // node can insert read-ahead silence when the next segment is cached.
+        let player = SentencePlayer(offline: true)
+        defer { player.stop() }
+        let startOffset = replies[index].count
         try player.enqueue(pcm, played: {})
         guard let buffer = AVAudioPCMBuffer(pcmFormat: player.engine.manualRenderingFormat,
                                             frameCapacity: 4096) else { throw VoiceError.failed }
@@ -72,6 +77,10 @@ final class DigitalRun {
                   buffer.frameLength == n, let x = buffer.floatChannelData?[0] else { throw VoiceError.failed }
             replies[index].append(Data(bytes: x, count: Int(n) * 4))
             left -= n
+        }
+        guard replies[index][startOffset...].elementsEqual(input) else {
+            failure = "Offline render changed PCM samples"
+            throw VoiceError.failed
         }
         mark("rendered")
         events[index]["segments", default: 0] += 1
@@ -141,7 +150,6 @@ func checkQwen(_ catalog: Catalog) async throws {
     let p = Practice(catalog, store: store, audio: audio) { _,_ in throw VoiceError.invalid }
     if let comparison {
         p.useStreaming = comparison != "--serial"
-        p.eagerBoundaries = comparison != "--previous"
         audio.cache.enabled = comparison != "--previous"
         p.qwenTemperature = 0
     }
@@ -216,6 +224,28 @@ func checkQwen(_ catalog: Catalog) async throws {
             result["cacheBytes"] = Double(audio.cache.bytes)
             result["identicalPCM"] = raw == run.originals[1] ? 1 : 0
             result["identicalRender"] = rendered == run.replies[1] ? 1 : 0
+            if audio.cache.enabled {
+                let source = run.replies[1]
+                result["renderByteDelta"] = Double(rendered.count - source.count)
+                var peak = 0.0, energy = 0.0
+                var differing = 0
+                let length = min(source.count, rendered.count) / 4
+                source.withUnsafeBytes { (a: UnsafeRawBufferPointer) in
+                    rendered.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+                        for i in 0..<length {
+                            let delta = Double(a.loadUnaligned(fromByteOffset: 4*i, as: Float.self))
+                                - Double(b.loadUnaligned(fromByteOffset: 4*i, as: Float.self))
+                            if delta != 0 { differing += 1 }
+                            peak = max(peak, abs(delta))
+                            energy += delta * delta
+                        }
+                    }
+                }
+                result["peakDifference"] = peak
+                result["differentSamples"] = Double(differing)
+                result["rmsDifference"] = sqrt(energy / Double(max(1, length)))
+                try DigitalRun.save(NativeAudio.buffer(rendered), to: output.appendingPathComponent("replay.wav"))
+            }
             let capture = Capture(rate: 24000)!
             capture.append(try NativeAudio.buffer(rendered))
             let heard = String(decoding: try await asr.call(capture.input()), as: UTF8.self)
@@ -226,7 +256,7 @@ func checkQwen(_ catalog: Catalog) async throws {
             if !audio.cache.enabled {
                 guard result["cacheHits"] == nil else { throw VoiceError.failed }
             } else if result["cacheHits"] == total {
-                guard raw == run.originals[1] else { throw VoiceError.failed }
+                guard raw == run.originals[1], rendered == run.replies[1] else { throw VoiceError.failed }
             }
             return result
         }

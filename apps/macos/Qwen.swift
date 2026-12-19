@@ -44,7 +44,7 @@ enum QwenHost: String, CaseIterable {
         return response
     }
 
-    func reply(_ instructions: String, _ prompt: String, temperature: Double = 0.2, eager: Bool = true,
+    func reply(_ instructions: String, _ prompt: String, temperature: Double = 0.2,
                preview: (@MainActor @Sendable (String) -> Void)? = nil) async throws -> Answer {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
@@ -73,7 +73,7 @@ enum QwenHost: String, CaseIterable {
               response.expectedContentLength <= 65536 else { throw VoiceError.failed }
         if let preview {
             guard response.mimeType == "text/event-stream" else { throw VoiceError.invalid }
-            var stream = QwenEvents(host: self, eager: eager)
+            var stream = QwenEvents(host: self)
             for try await byte in bytes {
                 if let prefix = try stream.push(byte) {
                     try Task.checkCancellation()
@@ -115,8 +115,7 @@ struct QwenEvents {
     private var text = ""
     private var offered = 0
 
-    private let eager: Bool
-    init(host: QwenHost, eager: Bool = true) { self.host = host; self.eager = eager }
+    init(host: QwenHost) { self.host = host }
 
     mutating func push(_ byte: UInt8) throws -> String? {
         count += 1
@@ -146,7 +145,7 @@ struct QwenEvents {
               !text.lowercased().contains("<think"), !text.lowercased().contains("</think") else {
             throw VoiceError.invalid
         }
-        guard !stopped, offered < 2, let prefix = SpeechSegments.confirmed(text, after: offered, eager: eager),
+        guard !stopped, offered < 2, let prefix = SpeechSegments.confirmed(text, after: offered),
               coach_v1_english(prefix) else { return nil }
         offered = SpeechSegments.split(prefix).count
         return prefix
