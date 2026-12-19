@@ -29,16 +29,24 @@ static bool send(const void *data, uint32_t n) {
         (!n || fwrite(data, 1, n, stdout) == n) && fflush(stdout) == 0;
 }
 
-static const SherpaOnnxOfflineRecognizer *whisper() {
+static const SherpaOnnxOfflineRecognizer *whisper(const char *kind) {
+    const char *name = !strcmp(kind, "whisper") ? "tiny.en" :
+        !strcmp(kind, "base") ? "base.en" : !strcmp(kind, "small") ? "small.en" :
+        !strcmp(kind, "turbo") ? "turbo" : nullptr;
+    if (!name) return nullptr;
+    const std::string prefix(name);
+    const auto enc = prefix + "-encoder.int8.onnx";
+    const auto dec = prefix + "-decoder.int8.onnx";
+    const auto tokens = prefix + "-tokens.txt";
     SherpaOnnxOfflineRecognizerConfig c{};
     c.feat_config.sample_rate = 16000;
-    c.feat_config.feature_dim = 80;
+    c.feat_config.feature_dim = prefix == "turbo" ? 128 : 80;
     auto &m = c.model_config;
-    m.whisper.encoder = "tiny.en-encoder.int8.onnx";
-    m.whisper.decoder = "tiny.en-decoder.int8.onnx";
+    m.whisper.encoder = enc.c_str();
+    m.whisper.decoder = dec.c_str();
     m.whisper.language = "en";
     m.whisper.task = "transcribe";
-    m.tokens = "tiny.en-tokens.txt";
+    m.tokens = tokens.c_str();
     m.num_threads = 3;
     m.provider = "cpu";
     c.decoding_method = "greedy_search";
@@ -64,7 +72,7 @@ static const SherpaOnnxOfflineTts *kokoro() {
 
 int main(int argc, char **argv) {
     if (argc != 2 || !isolate()) return 2;
-    const auto *asr = !strcmp(argv[1],"whisper") ? whisper() : nullptr;
+    const auto *asr = whisper(argv[1]);
     const auto *tts = !strcmp(argv[1],"kokoro") ? kokoro() : nullptr;
     if (!asr && !tts) return 3;
     pollfd input{STDIN_FILENO, POLLIN, 0};

@@ -3,9 +3,17 @@ import CryptoKit
 import Combine
 
 enum Engine: String, CaseIterable {
-    case whisper, kokoro
-    var label: String { self == .whisper ? "Whisper Tiny.en" : "Kokoro v1.0" }
-    var license: String { self == .whisper ? "MIT" : "Apache-2.0 · eSpeak NG GPL" }
+    case whisper, base, small, turbo, kokoro
+    var label: String {
+        switch self {
+        case .whisper: return "Tiny.en"
+        case .base: return "Base.en"
+        case .small: return "Small.en"
+        case .turbo: return "Large V3 Turbo"
+        case .kokoro: return "Kokoro v1.0"
+        }
+    }
+    var license: String { self != .kokoro ? "MIT" : "Apache-2.0 · eSpeak NG GPL" }
     var pack: Pack { Pack.index[rawValue]! }
 }
 
@@ -76,6 +84,7 @@ struct Pack: Decodable {
         guard tar.terminationStatus == 0 else { throw VoiceError.invalid }
         let extracted = stage.appendingPathComponent(folder)
         try verify(extracted)
+        try Task.checkCancellation()
         let dest = root.appendingPathComponent(location.lastPathComponent)
         if fm.fileExists(atPath: dest.path) {
             _ = try fm.replaceItemAt(dest, withItemAt: extracted)
@@ -93,6 +102,7 @@ struct Pack: Decodable {
         guard response.url?.scheme == "https", (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw VoiceError.failed
         }
+        try Task.checkCancellation()
         _ = try install(file, under: Self.root)
     }
 }
@@ -105,7 +115,7 @@ enum WhisperMode: String, CaseIterable {
         case .metal: return "Metal"
         case .both: return "Core ML + Metal"
         case .cpu: return "CPU · Q8"
-        case .original: return "系統或已下載的 INT8"
+        case .original: return "系統或選用 INT8"
         }
     }
     static let executable = Bundle.main.bundleURL.appendingPathComponent(
@@ -119,19 +129,22 @@ enum WhisperMode: String, CaseIterable {
 }
 
 @MainActor final class Engines: ObservableObject {
-    @Published var mode: WhisperMode = {
-        guard WhisperMode.available else { return .original }
-        let defaults = UserDefaults.standard
-        if let name = defaults.string(forKey: "whisperMode"), let mode = WhisperMode(rawValue: name) {
-            return mode
-        }
-        return defaults.object(forKey: "whisper") == nil ? .coreml : .original
-    }() {
+    private let store: UserDefaults
+    init(store: UserDefaults = .standard) {
+        self.store = store
+        if !WhisperMode.available { mode = .original }
+        else if let name = store.string(forKey: "whisperMode"), let saved = WhisperMode(rawValue: name) {
+            mode = saved
+        } else { mode = store.object(forKey: "whisper") == nil ? .coreml : .original }
+    }
+    @Published var mode: WhisperMode {
         didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: "whisperMode")
+            onChange?(.whisper)
+            store.set(mode.rawValue, forKey: "whisperMode")
             message = ""
         }
     }
+    var recognizer: Engine? { active.first(where: { $0 != .kokoro }) }
     @Published var active = Set<Engine>()
     @Published var ready = Set<Engine>()
     @Published var installing = Set<Engine>()
@@ -140,41 +153,79 @@ enum WhisperMode: String, CaseIterable {
         if #available(macOS 13.4, *) { return true }
         return false
     }
+    var onChange: ((Engine) -> Void)?
+    private var jobs: [Engine:Task<Void,Never>] = [:]
+    @Published private(set) var scanning = false
     private var scanned = false
     func load() async {
         guard supported else { message = "原生模型需要 macOS 13.4 以上。"; return }
         guard !scanned else { return }
         scanned = true
+        scanning = true
+        defer { scanning = false }
+        let selected = store.string(forKey: "recognizer") ?? Engine.whisper.rawValue
         for engine in Engine.allCases {
             let exists = FileManager.default.fileExists(atPath: engine.pack.location.path)
             guard exists else { continue }
             let valid = await Task.detached { (try? engine.pack.verify(engine.pack.location)) != nil }.value
             if valid {
                 ready.insert(engine)
-                if UserDefaults.standard.bool(forKey: engine.rawValue) { active.insert(engine) }
+                if (engine == .kokoro || selected == engine.rawValue) && store.bool(forKey: engine.rawValue) {
+                    active.insert(engine)
+                }
             } else { message = "\(engine.label) 驗證失敗，請重新下載。" }
         }
     }
     func choose(_ e: Engine, _ enabled: Bool) {
-        if enabled && ready.contains(e) { active.insert(e) } else { active.remove(e) }
-        UserDefaults.standard.set(active.contains(e), forKey: e.rawValue)
+        guard !enabled || ready.contains(e) else { return }
+        if enabled && e != .kokoro {
+            if let old = recognizer, old != e {
+                active.remove(old)
+                store.set(false, forKey: old.rawValue)
+            }
+            store.set(e.rawValue, forKey: "recognizer")
+            if mode != .original { mode = .original }
+        }
+        if enabled { active.insert(e) } else { active.remove(e) }
+        onChange?(e)
+        store.set(active.contains(e), forKey: e.rawValue)
     }
     func install(_ e: Engine) {
-        guard supported, installing.insert(e).inserted else { return }
+        guard supported, !scanning, !ready.contains(e), installing.insert(e).inserted else { return }
         message = ""
-        Task {
-            defer { installing.remove(e) }
+        jobs[e] = Task {
+            defer { installing.remove(e); jobs[e] = nil }
             do {
                 try await e.pack.download()
                 ready.insert(e)
-                choose(e, true)
-            } catch { message = "\(e.label) 下載或驗證失敗，仍可使用系統語音。" }
+                if Task.isCancelled { message = "下載已完成，模型尚未啟用。" }
+                else if e == .kokoro || (mode == .original && recognizer == nil) { choose(e, true) }
+                else { message = "已安裝 " + e.label + "，請開啟開關切換。" }
+            } catch {
+                message = Task.isCancelled ? "已取消下載。" : "\(e.label) 下載或驗證失敗，仍可使用系統語音。"
+            }
         }
     }
+    func cancelDownload(_ e: Engine) { jobs[e]?.cancel() }
+
+    func uninstall(_ e: Engine) {
+        guard ready.contains(e), !scanning, !installing.contains(e) else { return }
+        choose(e, false)
+        let url = e.pack.location
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            ready.remove(e)
+            message = "\(e.label) 已移至垃圾桶。"
+        } catch {
+            message = "無法移至垃圾桶，模型已停用。"
+        }
+    }
+
 }
 
 // Calls are serialized off the UI thread. Cancellation can interrupt blocked I/O.
-// A worker is evicted after 60 s idle or on the first incomplete response.
+// The serial queue owns handles and timers. Pressure waits for an active
+// request to finish, while explicit cancellation also interrupts blocked I/O.
 final class VoicePipe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "OpenCoach.inference", qos: .userInitiated)
     private let lock = NSLock()
@@ -183,6 +234,54 @@ final class VoicePipe: @unchecked Sendable {
     private let directory: URL
     private var child: Process?
     private var generation = 0
+    private var launchedGeneration = -1
+    private var idle: DispatchWorkItem?
+    private var pressure: DispatchSourceMemoryPressure?
+    private var constrained = false
+    private var uses = 0
+
+    static func retention(_ uses: Int) -> Double {
+        uses == 0 ? 15 : (uses == 1 ? 30 : 55)
+    }
+
+    private func retire() {
+        idle?.cancel()
+        idle = nil
+        if let p = child {
+            if p.isRunning { p.terminate() }
+            p.waitUntilExit()
+        }
+        lock.lock()
+        child = nil
+        lock.unlock()
+        reader = nil
+        writer = nil
+        uses = 0
+    }
+
+    private func armIdle() {
+        idle?.cancel()
+        if constrained { retire(); return }
+        let item = DispatchWorkItem { [weak self] in self?.retire() }
+        idle = item
+        queue.asyncAfter(deadline: .now() + Self.retention(uses), execute: item)
+    }
+
+    private func setPressure(_ high: Bool) {
+        constrained = high
+        if high { retire() }
+    }
+
+    func releaseIdle() { queue.async { [weak self] in self?.retire() } }
+
+    func statusForCheck(pressure: Bool? = nil) async -> Int32? {
+        await withCheckedContinuation { completion in
+            queue.async { [self] in
+                if let pressure { setPressure(pressure) }
+                completion.resume(returning: child?.isRunning == true ? child?.processIdentifier : nil)
+            }
+        }
+    }
     private var reader: FileHandle?
     private var writer: FileHandle?
 
@@ -190,13 +289,24 @@ final class VoicePipe: @unchecked Sendable {
         self.mode = mode
         self.kind = kind
         self.directory = directory ?? kind.pack.location
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: queue)
+        pressure = source
+        source.setEventHandler { [weak self] in
+            guard let self, let events = self.pressure?.data else { return }
+            self.setPressure(!events.intersection([.warning, .critical]).isEmpty)
+        }
+        source.resume()
     }
-    deinit { cancel() }
+    deinit { pressure?.cancel(); idle?.cancel(); cancel() }
     func cancel() {
         lock.lock()
         defer { lock.unlock() }
         generation &+= 1
         if let p = child, p.isRunning { p.terminate() }
+        queue.async { [weak self] in
+            guard let self, self.launchedGeneration != self.counter() else { return }
+            self.retire()
+        }
     }
     private func counter() -> Int {
         lock.lock()
@@ -205,7 +315,9 @@ final class VoicePipe: @unchecked Sendable {
     }
     private func launch(_ id: Int) throws {
         guard counter() == id else { throw VoiceError.stopped }
-        if let p = child, p.isRunning { return }
+        idle?.cancel()
+        if let p = child, p.isRunning, launchedGeneration == id { return }
+        retire()
         let p = Process()
         if mode == .original {
             try kind.pack.verify(directory)
@@ -227,15 +339,19 @@ final class VoicePipe: @unchecked Sendable {
         defer { lock.unlock() }
         guard generation == id else { throw VoiceError.stopped }
         try p.run()
+        launchedGeneration = id
         child = p
         writer = input.fileHandleForWriting
         reader = output.fileHandleForReading
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     }
-    // Start warming the selected engine only after microphone consent.
+    // Launch without sending any audio or text.
     func prepare() {
         let id = counter()
-        queue.async { [self] in try? launch(id) }
+        queue.async { [self] in
+            guard !constrained, id == counter() else { return }
+            do { try launch(id); armIdle() } catch { return }
+        }
     }
     private func receive(_ size: Int) throws -> Data {
         var result = Data()
@@ -250,7 +366,7 @@ final class VoicePipe: @unchecked Sendable {
     }
     func call(_ data: Data, voice: UInt32 = 0, speed: UInt32 = 100) async throws -> Data {
         let id = counter()
-        guard !data.isEmpty, data.count <= (kind == .whisper ? 1920000 : 2400) else { throw VoiceError.invalid }
+        guard !data.isEmpty, data.count <= (kind != .kokoro ? 1920000 : 2400) else { throw VoiceError.invalid }
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
@@ -266,15 +382,14 @@ final class VoicePipe: @unchecked Sendable {
                     try writer!.write(contentsOf: header)
                     try writer!.write(contentsOf: data)
                     let n = try receive(4).withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self)) }
-                    guard n > 0, n <= (kind == .whisper ? 16384 : 11520000) else { throw VoiceError.failed }
+                    guard n > 0, n <= (kind != .kokoro ? 16384 : 11520000) else { throw VoiceError.failed }
                     let result = try receive(n)
                     guard counter() == id else { throw VoiceError.stopped }
+                    uses += 1
+                    armIdle()
                     continuation.resume(returning: result)
                 } catch {
-                    if let p = child {
-                        if p.isRunning { p.terminate() }
-                        p.waitUntilExit()
-                    }
+                    if launchedGeneration == id { retire() }
                     continuation.resume(throwing: error)
                 }
             }

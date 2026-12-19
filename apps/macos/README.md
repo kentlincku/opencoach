@@ -19,22 +19,25 @@ bash apps/macos/build.sh
 3. 若 macOS 26 以上的 Apple Intelligence 已就緒，可切到「Apple 本機對話」。在生成中取消或換課，舊回答不應顯示或播放。無系統模型時可使用跟讀。
 4. 錄音需要麥克風權限。Apple 辨識另需語音辨識權限與裝置端美式英文支援。拒絕權限時改用文字，沒有雲端備援。
 
-## 本機語音模型（0.2.0）
+## 本機語音模型（0.7.0）
 
-Apple Silicon、macOS 13.4 以上可選。側欄的兩個下載鍵各自獨立，安裝後自動選用。關閉個別開關可立即切回系統服務，已安裝的模型仍保留。只有發起下載才需連網。系統服務可用性依裝置而異。
+Apple Silicon、macOS 13.4 以上可選。按側欄「本機語音與模型」可分別下載。已有辨識引擎時，新下載的辨識模型需手動開啟，切換到 INT8 會改用 CPU。關閉個別開關可立即切回系統服務，已安裝的模型仍保留。只有發起下載才需連網。系統服務可用性依裝置而異。
 
 | 模型 | 下載量 | 安裝內容 | 使用方式 |
 |---|---:|---|---|
-| Whisper Tiny.en INT8 | 113 MiB | 英文編碼器、解碼器和詞表 | 按錄音再按結束，或達 30 秒自動結束，整段辨識 |
+| Whisper Tiny.en INT8 | 113 MiB | 英文編碼器、解碼器和詞表 | 整段辨識，最長 30 秒 |
+| Whisper Base.en INT8 | 199 MiB | 英文編碼器、解碼器和詞表 | CPU |
+| Whisper Small.en INT8 | 606 MiB | 英文編碼器、解碼器和詞表 | CPU |
+| Whisper Large V3 Turbo INT8 | 538 MiB | 多語編碼器、解碼器和詞表 | CPU，固定辨識英文 |
 | Kokoro v1.0 INT8 | 126 MiB | 模型、音色表、詞表和英文發音資料 | 聽示範或自動朗讀，按教練選音色與速度 |
 
 安裝目錄在使用者資源庫的 `Application Support/OpenCoach Native/Models`。切勿混用舊版 MLX 或 FP16 檔案。安裝時檢查封存檔大小與 SHA-256，僅解出清單內檔案，再核對每個檔案。啟動服務前重新驗證。驗證失敗時不會啟動該模型。Kokoro 推論失敗可改由系統朗讀，Whisper 失敗則提示改用文字或切換引擎，錄音不重送。
 
-兩個 VoiceWorker 各自按需啟動，60 秒閒置後退出。透過本機管線傳遞有大小上限的 PCM 與文字，不寫對話音檔。每次推論限時 45 秒。語音程序使用系統沙箱限制存取，無法套用時停止。此預覽版使用已棄用的 sandbox_init，公開發布前須評估替換及上游第三方授權。音色對應取自模型 metadata。系統聲音與 Kokoro 的音高、語調不保證相同。
+辨識和朗讀程序各自按需啟動。宿主在預熱後 15 秒、首個推論後 30 秒、多次推論後 55 秒閒置時釋放，子程序另有 60 秒保護逾時。透過本機管線傳遞有大小上限的 PCM 與文字，不寫對話音檔。每次推論限時 45 秒。語音程序使用系統沙箱限制存取，無法套用時停止。此預覽版使用已棄用的 sandbox_init，公開發布前須評估替換及上游第三方授權。音色對應取自模型 metadata。系統聲音與 Kokoro 的音高、語調不保證相同。
 
 ### 重現與驗證
 
-建置會下載固定 SHA-256 的 sherpa-onnx 1.12.29 靜態元件、對應原始碼與 ONNX Runtime 1.23.2。可透過 SHERPA_STATIC_ARCHIVE、SHERPA_SOURCE_ARCHIVE、ORT_ARCHIVE 指向三份已下載的封存檔。舊的 SHERPA_ARCHIVE 共用函式庫封存檔無法替代靜態元件。來源與授權見 Licenses 及 models.json。以下無頭檢查不會詢問麥克風權限。準備 models.json 的兩個封存檔，以各自 folder 加 .tbz 命名，另取 Whisper 封存檔內 test_wavs/0.wav。
+建置會下載固定 SHA-256 的 sherpa-onnx 1.12.29 靜態元件、對應原始碼與 ONNX Runtime 1.23.2。可透過 SHERPA_STATIC_ARCHIVE、SHERPA_SOURCE_ARCHIVE、ORT_ARCHIVE 指向三份已下載的封存檔。舊的 SHERPA_ARCHIVE 共用函式庫封存檔無法替代靜態元件。來源與授權見 Licenses 及 models.json。以下無頭檢查不會詢問麥克風權限。Tiny.en 與 Kokoro 是必備測試檔，另外三種辨識檔若缺少會顯示 SKIP。準備 models.json 的封存檔，以各自 folder 加 .tbz 命名，另取 Whisper 封存檔內 test_wavs/0.wav。
 
 ```sh
 exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
@@ -114,3 +117,12 @@ exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
 ```sh
 python3 apps/macos/benchmark-kokoro.py "OpenCoach Native.app/Contents/MacOS/VoiceWorker" /path/to/kokoro-int8-multi-lang-v1_0
 ```
+
+## 0.7.0 本機練習流程
+
+1. 跟讀可以輸入文字，或手動錄音並結束。勾選「停頓 1.2 秒後送出」後，必須先偵測到持續說話，靜音才會結束錄音。此判斷使用音量門檻，背景聲或思考停頓可能誤判。可改用手動模式。
+2. 在 Apple 本機對話中按「開始連續對話」才會進入連續收音。每輪教練回覆經檢查並播放完畢後才再錄音。按 Esc、停止、切換教練或課程、離開 App、收音或生成失敗即停止連續模式。切換其他 App 時不會自動恢復麥克風。可用「跟讀回覆」改練上一段教練文字。
+3. 啟用 Kokoro 和自動朗讀時，生成回覆期間可預先載入模型。預熱不提交任何文字。收到記憶體警告時，序列佇列會在當前呼叫完成後釋放程序，壓力持續時不做預熱。朗讀中的 PCM 由播放佇列保存。已下載模型不會因此刪除。
+4. 在「本機語音與模型」下載、取消、切換或移至垃圾桶。只有內建 Tiny.en Q8 支援 Core ML 和 Metal。其他 INT8 模型各自有固定下載雜湊與檔案清單，啟動前重新核對。下載取消若已進入解壓或校驗階段，會在下次取消檢查時結束。先以內建辨識搭配系統朗讀使用，可免下載模型。
+5. 在「教練、課程與備份」可改教練、調整聲音及編輯或新增課程。匯入原生版 JSON 後可先檢視，套用前驗證版本、教練識別碼、課程、進度關聯、字串和資料量。套用會開始新對話。備份不含錄音、對話、憑證或模型，無法讀取 Electron 的快照。
+6. 原生版不會取代舊版或自動移轉帳號。請先保留原 App。若需要回退，先匯出新版練習資料，再開啟原 App。較早版本不會顯示自訂課程與教練。

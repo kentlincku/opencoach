@@ -46,7 +46,14 @@ struct NativeApp: App {
         Window("OpenCoach Native", id: "practice") {
             PracticeView(p: practice)
                 .frame(minWidth: 850, minHeight: 580)
-                .onDisappear { practice.stop() }
+                .onDisappear { practice.stop(); practice.audio.releaseModels() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                    if practice.recording || practice.continuous { practice.stop() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    practice.stop()
+                    practice.audio.releaseModels()
+                }
         }
         .defaultSize(width: 1020, height: 700)
     }
@@ -54,6 +61,7 @@ struct NativeApp: App {
 
 struct PracticeView: View {
     @ObservedObject var p: Practice
+    @ViewState private var editing = false
     private let accent = Color(red: 0.09, green: 0.51, blue: 0.48)
 
     var body: some View {
@@ -92,6 +100,8 @@ struct PracticeView: View {
                         }.buttonStyle(.plain).disabled(!p.unlocked(item))
                     }
                 }
+                Button { editing = true } label: { Label("教練、課程與備份", systemImage: "slider.horizontal.3") }
+                    .disabled(p.busy || p.recording || p.playing)
                 EnginePanel(engines: p.audio.engines)
                     .disabled(p.busy || p.recording || p.playing)
                 Label("語音與文字都留在本機", systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary)
@@ -126,6 +136,20 @@ struct PracticeView: View {
                     }.onChange(of: p.lines.last?.id) { id in if let id { scroll.scrollTo(id, anchor: .bottom) } }
                 }
                 if p.busy { ProgressView("正在準備回答…").controlSize(.small) }
+                if p.recording { Label("正在收音或辨識，最長錄音 30 秒", systemImage: "waveform").foregroundStyle(accent) }
+                if p.playing { Label("正在合成或播放", systemImage: "speaker.wave.2").foregroundStyle(accent) }
+                if p.continuous {
+                    Button("停止連續對話") { p.stop() }.tint(.red)
+                } else {
+                    HStack {
+                        Toggle("停頓 1.2 秒後送出", isOn: $p.autoFinish)
+                        Spacer()
+                        if p.mode == .chat {
+                            Button("開始連續對話") { p.startContinuous() }.disabled(!usable)
+                                .help("開啟麥克風，教練朗讀完畢後自動開始下一輪。按 Esc 停止。")
+                        }
+                    }.disabled(p.busy || p.recording || p.playing)
+                }
                 if !p.warning.isEmpty { Text(p.warning).foregroundStyle(.orange) }
                 if p.mode == .chat && !p.hasModel {
                     Text("本機對話需要 macOS 26 以上並啟用 Apple Intelligence。跟讀練習不需要語言模型。")
@@ -134,7 +158,10 @@ struct PracticeView: View {
                 HStack {
                     Button { p.play(p.target) } label: { Label("聽示範", systemImage: "speaker.wave.2") }
                         .disabled(p.busy || p.recording)
-                    if p.mode == .chat { Toggle("自動朗讀", isOn: $p.readAloud) }
+                    if p.mode == .chat && p.lines.count > 1 {
+                        Button("跟讀回覆") { p.shadowReply() }.disabled(p.busy || p.recording || p.playing)
+                    }
+                    if p.mode == .chat { Toggle("自動朗讀", isOn: $p.readAloud).disabled(p.busy || p.recording || p.playing || p.continuous) }
                     Spacer()
                     Button(p.done.contains(p.lesson.id) ? "已完成" : "完成本課") { p.complete() }
                         .disabled(!p.canComplete || p.done.contains(p.lesson.id) || p.busy || p.recording)
@@ -155,6 +182,7 @@ struct PracticeView: View {
                 }.controlSize(.large)
             }.padding(26)
         }.tint(accent)
+        .sheet(isPresented: $editing) { LibraryEditor(p) }
         .onAppear { p.hasModel = LocalModel.available }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             p.hasModel = LocalModel.available
@@ -165,39 +193,76 @@ struct PracticeView: View {
 
 struct EnginePanel: View {
     @ObservedObject var engines: Engines
+    @ViewState private var expanded = false
+    @ViewState private var removing: Engine?
+    private var source: String {
+        if engines.mode != .original { return "Tiny.en · " + engines.mode.title }
+        return engines.recognizer.map { $0.label + " · INT8" } ?? "系統辨識"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             Divider()
-            Text("本機語音").font(.headline)
-            if WhisperMode.available {
-                Text("Whisper Tiny.en · 辨識").font(.caption)
-                Picker("推論模式", selection: $engines.mode) {
-                    ForEach(WhisperMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }.labelsHidden().accessibilityLabel("Whisper 推論模式")
+            Button { expanded = true } label: {
+                Label("本機語音與模型", systemImage: "waveform.badge.gearshape")
             }
-            ForEach(Engine.allCases.filter { $0 != .whisper || engines.mode == .original }, id: \.self) { e in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(e.label).fontWeight(.medium)
-                        Spacer()
-                        if engines.installing.contains(e) {
-                            ProgressView().controlSize(.small)
-                        } else if engines.ready.contains(e) {
-                            Toggle(e.label, isOn: Binding(get: { engines.active.contains(e) },
-                                                          set: { engines.choose(e, $0) }))
-                                .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        } else {
-                            Button("下載 \(e.pack.bytes / 1048576) MiB") { engines.install(e) }
-                                .controlSize(.small).disabled(!engines.supported)
-                        }
-                    }
-                    Text(engines.active.contains(e) ? "INT8 · 裝置端" : "使用系統語音 · " + e.license)
-                        .foregroundStyle(.secondary).font(.caption)
-                }
-            }
+            Text(source).font(.caption)
+            Text(engines.active.contains(.kokoro) ? "Kokoro · INT8" : "系統朗讀").font(.caption)
+            if engines.scanning { ProgressView("正在驗證模型").controlSize(.small) }
             if !engines.message.isEmpty { Text(engines.message).font(.caption).foregroundStyle(.orange) }
         }.task { await engines.load() }
+        .sheet(isPresented: $expanded) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("本機語音與模型").font(.title2.bold())
+                    Spacer()
+                    Button("完成") { expanded = false }.keyboardShortcut(.cancelAction)
+                }
+                Text("目前辨識方式  " + source).font(.headline)
+                if WhisperMode.available {
+                    Picker("推論模式", selection: $engines.mode) {
+                        ForEach(WhisperMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    Text("內建 Tiny.en Q8 不需下載。選擇下方 INT8 辨識模型會切換至 CPU。")
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+                Text("選用下載").font(.headline)
+                ForEach(Engine.allCases, id: \.self) { e in modelRow(e) }
+                Text("移除只會將該模型移至垃圾桶。關閉選用辨識與加速後會使用系統裝置端辨識。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !engines.message.isEmpty { Text(engines.message).foregroundStyle(.orange) }
+            }.padding(24).frame(width: 560)
+            .alert("將下載的模型移至垃圾桶？", isPresented: Binding(get: { removing != nil },
+                   set: { if !$0 { removing = nil } }), presenting: removing) { e in
+                Button("移至垃圾桶", role: .destructive) { engines.uninstall(e) }
+                Button("取消", role: .cancel) {}
+            } message: { e in Text(e.label + " 將停用。內建模型與練習進度會保留。") }
+        }
+    }
+
+    private func modelRow(_ e: Engine) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text((e == .kokoro ? "朗讀 · " : "辨識 · ") + e.label).fontWeight(.medium)
+                Text("下載 \(e.pack.bytes / 1048576) MiB  ·  " + e.license)
+                    .foregroundStyle(.secondary).font(.caption)
+            }
+            Spacer()
+            if engines.installing.contains(e) {
+                ProgressView().controlSize(.small)
+                Button("取消下載") { engines.cancelDownload(e) }
+            } else if engines.ready.contains(e) {
+                Button { removing = e } label: { Image(systemName: "trash") }
+                    .buttonStyle(.borderless).accessibilityLabel("移除" + e.label)
+                Toggle(e.label, isOn: Binding(get: {
+                    engines.active.contains(e) && (e == .kokoro || engines.mode == .original)
+                }, set: { engines.choose(e, $0) })).labelsHidden().toggleStyle(.switch)
+            } else {
+                Button("下載") { engines.install(e) }
+            }
+        }.disabled(!engines.supported || engines.scanning)
     }
 }

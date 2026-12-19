@@ -4,18 +4,21 @@ import Combine
 import FoundationModels
 #endif
 
-struct Coach: Decodable, Identifiable {
-    let id, name, title, prompt, greeting: String
-    let rate, pitch: Float
+struct Coach: Codable, Identifiable {
+    let id: String
+    var name, title, prompt, greeting: String
+    var voiceID: String?
+    var rate, pitch: Float
     let names: [String]
 }
-struct Lesson: Decodable, Identifiable {
-    let id, title, level, opening_line: String
-    let objectives: [String]
+struct Lesson: Codable, Identifiable {
+    let id: String
+    var title, level, opening_line: String
+    var objectives: [String]
 }
-struct Catalog: Decodable {
-    let coaches: [Coach]
-    let lessons: [Lesson]
+struct Catalog: Codable {
+    var coaches: [Coach]
+    var lessons: [Lesson]
 
     static func load() throws -> Catalog {
         guard let url = Bundle.main.url(forResource: "catalog", withExtension: "json") else {
@@ -61,9 +64,24 @@ enum Mode: String, CaseIterable {
 }
 
 @MainActor
+protocol PracticeAudio: AnyObject {
+    var engines: Engines { get }
+    var capturing: Bool { get }
+    func warmVoice()
+    func discardWarmup()
+    func releaseModels()
+    func stop()
+    func finish()
+    func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void)
+    func play(_ text: String, coach: Coach, ended: @escaping () -> Void)
+}
+extension Speech: PracticeAudio {}
+
+@MainActor
 final class Practice: ObservableObject {
-    let catalog: Catalog
-    let audio = Speech()
+    let defaults: Catalog
+    @Published private(set) var catalog: Catalog
+    let audio: any PracticeAudio
     let store: UserDefaults
     let generate: (String, String) async throws -> String
     private let session = coach_v1_create()
@@ -78,26 +96,51 @@ final class Practice: ObservableObject {
     @Published var warning = ""
     @Published var hasModel = false
     @Published var busy = false
-    @Published var readAloud = true
+    @Published var readAloud = true {
+        didSet { store.set(readAloud, forKey: "readAloud") }
+    }
+    @Published var autoFinish = false {
+        didSet { store.set(autoFinish, forKey: "autoFinish") }
+    }
+    @Published private(set) var continuous = false
+    private var cycle = UUID()
     @Published var recording = false
     @Published var playing = false
     @Published var score: Int?
     var canComplete: Bool { lines.contains(where: { $0.user }) }
 
-    init(_ catalog: Catalog, store: UserDefaults = .standard,
+    init(_ catalog: Catalog, store: UserDefaults = .standard, audio: (any PracticeAudio)? = nil,
          generate: @escaping (String, String) async throws -> String = LocalModel.generate) {
+        self.audio = audio ?? Speech()
+        defaults = catalog
+        let catalog = Library.restore(store, base: catalog)
         self.catalog = catalog
         self.generate = generate
         self.store = store
         let finished = Set(store.stringArray(forKey: "completed") ?? [])
-        done = finished
+        done = finished.intersection(catalog.lessons.map(\.id))
         coach = catalog.coaches.first { $0.id == store.string(forKey: "coach") } ?? catalog.coaches[0]
         let current = catalog.lessons.first { !finished.contains($0.id) } ?? catalog.lessons[0]
         lesson = current
         target = current.opening_line
         lines = [Line(user: false, text: current.opening_line)]
+        readAloud = store.object(forKey: "readAloud") as? Bool ?? true
+        autoFinish = store.bool(forKey: "autoFinish")
     }
     deinit { task?.cancel(); coach_v1_destroy(session) }
+
+    func apply(_ library: Library) throws {
+        let checked = try library.validated(base: defaults)
+        let data = try JSONEncoder().encode(checked)
+        stop()
+        catalog = checked.catalog
+        done = Set(checked.completed)
+        store.set(data, forKey: "library")
+        store.set(done.sorted(), forKey: "completed")
+        let current = catalog.lessons.first { $0.id == lesson.id && unlocked($0) }
+            ?? catalog.lessons.first(where: { unlocked($0) }) ?? catalog.lessons[0]
+        reset(current, catalog.coaches.first { $0.id == coach.id } ?? catalog.coaches[0], mode)
+    }
 
     func unlocked(_ item: Lesson) -> Bool {
         done.contains(item.id) || catalog.lessons.first { !done.contains($0.id) }?.id == item.id
@@ -110,6 +153,7 @@ final class Practice: ObservableObject {
     func reset(_ item: Lesson, _ profile: Coach, _ choice: Mode) {
         guard unlocked(item) else { return }
         stop()
+        audio.releaseModels()
         lesson = item
         coach = profile
         store.set(coach.id, forKey: "coach")
@@ -121,6 +165,12 @@ final class Practice: ObservableObject {
         score = nil
     }
     func stop() {
+        continuous = false
+        interrupt()
+    }
+    private func interrupt() {
+        cycle = UUID()
+        if busy { audio.discardWarmup() }
         coach_v1_cancel(session)
         task?.cancel()
         task = nil
@@ -129,11 +179,29 @@ final class Practice: ObservableObject {
         recording = false
         playing = false
     }
-    func play(_ text: String) {
+    func play(_ text: String, reply: Bool = false) {
         guard !busy && !recording else { return }
-        stop()
+        if !reply { stop() }
+        let token = cycle
         playing = true
-        audio.play(text, coach: coach) { [weak self] in self?.playing = false }
+        audio.play(text, coach: coach) { [weak self] in
+            guard let self, self.cycle == token, self.playing else { return }
+            self.playing = false
+            if self.continuous && reply { self.record() }
+        }
+    }
+    func shadowReply() {
+        guard !busy, !recording, !playing, mode == .chat else { return }
+        let phrase = target
+        reset(lesson, coach, .repeatLine)
+        target = phrase
+        lines = [Line(user: false, text: phrase)]
+    }
+    func startContinuous() {
+        guard mode == .chat, hasModel, !busy, !playing, !recording else { return }
+        readAloud = true
+        continuous = true
+        record()
     }
     func record() {
         if recording {
@@ -141,15 +209,16 @@ final class Practice: ObservableObject {
             return
         }
         guard !busy else { return }
-        stop()
+        interrupt()
+        let token = cycle
         recording = true
         warning = ""
-        audio.listen { [weak self] text, final, error in
-            guard let self else { return }
+        audio.listen(autoFinish: autoFinish || continuous) { [weak self] text, final, error in
+            guard let self, self.cycle == token, self.recording else { return }
             if !text.isEmpty { self.draft = text }
             if final {
                 self.recording = false
-                if let error { self.warning = error }
+                if let error { self.continuous = false; self.warning = error }
                 else if !text.isEmpty { self.submit() }
             }
         }
@@ -157,12 +226,13 @@ final class Practice: ObservableObject {
     func submit() {
         let input = String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))
         guard !input.isEmpty, !busy, !recording else { return }
-        stop()
+        interrupt()
         warning = ""
         let user = Line(user: true, text: input)
         if mode == .repeatLine {
             let mark = coach_v1_score(target, input)
             score = Int(mark)
+            if lines.count >= 201 { lines.removeFirst(2) }
             lines.append(user)
             lines.append(Line(user: false, text: "單字命中率  \(mark)%"))
             draft = ""
@@ -174,6 +244,7 @@ final class Practice: ObservableObject {
         let history = lines.suffix(8).map { ($0.user ? "Student: " : "Coach: ") + String($0.text.prefix(450)) }
         let prompt = history.joined(separator: "\n") + "\nStudent: " + input
         busy = true
+        if readAloud { audio.warmVoice() }
         let infer = generate
         task = Task { [weak self] in
             do {
@@ -188,17 +259,22 @@ final class Practice: ObservableObject {
                 self.busy = false
                 self.task = nil
                 guard coach_v1_english(answer) else {
+                    self.continuous = false
+                    self.audio.discardWarmup()
                     self.warning = "教練未能以英文回答，請再試一次。"
                     return
                 }
                 self.draft = ""
+                if self.lines.count >= 201 { self.lines.removeFirst(2) }
                 self.lines += [user, Line(user: false, text: answer)]
                 self.target = answer
-                if self.readAloud { self.play(answer) }
+                if self.readAloud { self.play(answer, reply: true) }
             } catch {
                 guard let self, coach_v1_finish(self.session, ticket) else { return }
                 self.busy = false
                 self.task = nil
+                self.continuous = false
+                self.audio.discardWarmup()
                 self.warning = "本機模型未能回答。請確認 Apple Intelligence 可用，或切換至跟讀練習。"
             }
         }

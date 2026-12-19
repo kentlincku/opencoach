@@ -66,3 +66,49 @@ enum NativeAudio {
         return b
     }
 }
+
+// One detector per input tap. Require sustained activity before counting
+// quiet frames, so an initial pause or a short click does not end a turn.
+struct Endpoint {
+    private var voiced = 0.0
+    private var quiet = 0.0
+    private var floor = 0.001
+    private(set) var heard = false
+    private var finished = false
+
+    mutating func push(rms: Double, seconds: Double) -> Bool {
+        guard !finished, seconds > 0, rms.isFinite else { return false }
+        if rms >= max(0.008, min(floor * 3, 0.05)) {
+            voiced += seconds
+            quiet = 0
+            if voiced >= 0.16 { heard = true }
+        } else {
+            if !heard { floor = floor * 0.9 + rms * 0.1; voiced = 0 }
+            quiet += seconds
+        }
+        finished = heard && quiet >= 1.2
+        return finished
+    }
+}
+
+final class InputMonitor {
+    private var detector = Endpoint()
+    private let lock = NSLock()
+    var heard: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return detector.heard
+    }
+    func ended(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let x = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return false }
+        let n = Int(buffer.frameLength)
+        var total: Float = 0
+        for i in 0..<n {
+            let sample = x[i * buffer.stride]
+            total += sample * sample
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return detector.push(rms: sqrt(Double(total) / Double(n)), seconds: Double(n) / buffer.format.sampleRate)
+    }
+}

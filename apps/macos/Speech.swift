@@ -1,21 +1,48 @@
 import AVFoundation
 import Speech
 
-private func feed(_ request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
-    { buffer, _ in request.append(buffer) }
+private func monitoredTap(_ monitor: InputMonitor?, _ process: @escaping (AVAudioPCMBuffer) -> Void,
+                          _ finish: @escaping () -> Void) -> AVAudioNodeTapBlock {
+    { buffer, _ in
+        process(buffer)
+        if monitor?.ended(buffer) == true { DispatchQueue.main.async(execute: finish) }
+    }
 }
-
-private func captureTap(_ capture: Capture) -> AVAudioNodeTapBlock {
-    { buffer, _ in capture.append(buffer) }
+private func feed(_ request: SFSpeechAudioBufferRecognitionRequest, _ monitor: InputMonitor?,
+                  _ finish: @escaping () -> Void) -> AVAudioNodeTapBlock {
+    monitoredTap(monitor, { request.append($0) }, finish)
+}
+private func captureTap(_ capture: Capture, _ monitor: InputMonitor?,
+                        _ finish: @escaping () -> Void) -> AVAudioNodeTapBlock {
+    monitoredTap(monitor, { capture.append($0) }, finish)
 }
 
 @MainActor
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     let engines = Engines()
-    private var whisper = VoicePipe(.whisper)
+    private var whisper: VoicePipe
+    private var currentEngine = Engine.whisper
     private var currentMode = WhisperMode.original
     private let kokoro = VoicePipe(.kokoro)
+    private var monitor: InputMonitor?
     private var capture: Capture?
+    func warmVoice() {
+        if engines.active.contains(.kokoro) { kokoro.prepare() }
+    }
+    func releaseModels() {
+        whisper.cancel()
+        kokoro.cancel()
+    }
+    func discardWarmup() { kokoro.releaseIdle() }
+    init(whisper: VoicePipe = VoicePipe(.whisper)) {
+        self.whisper = whisper
+        super.init()
+        engines.onChange = { [weak self] engine in
+            guard let self else { return }
+            if engine == .kokoro && self.stream == nil { self.kokoro.cancel() }
+            if engine != .kokoro && self.work == nil && !self.capturing { self.whisper.cancel() }
+        }
+    }
     private var work: Task<Void, Never>?
     private var playback: SentencePlayer?
     private var stream: KokoroStream?
@@ -43,7 +70,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             ended()
             return
         }
-        guard engines.active.contains(.kokoro), let sid = NativeAudio.ids[coach.id] else {
+        guard engines.active.contains(.kokoro), let sid = NativeAudio.ids[coach.voiceID ?? coach.id] else {
             systemPlay(text, coach)
             return
         }
@@ -88,35 +115,49 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         Task { @MainActor in
             guard item === self.utterance else { return }
             self.utterance = nil
-            self.ended?()
+            let callback = self.ended
             self.ended = nil
+            callback?()
         }
     }
 
-    func listen(_ callback: @escaping (String, Bool, String?) -> Void) {
+    func beginCapture(_ capture: Capture) {
+        self.capture = capture
+        whisper.prepare()
+    }
+
+    func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void) {
         stop()
         received = callback
         let id = epoch
+        let detector = autoFinish ? InputMonitor() : nil
+        monitor = detector
+        let endpoint: () -> Void = { [weak self] in
+            guard let self, self.epoch == id else { return }
+            self.finish()
+        }
         Task { [self] in
-            if engines.mode != .original || engines.active.contains(.whisper) {
+            let mode = engines.mode
+            let selected = mode == .original ? engines.recognizer : .whisper
+            if let selected {
                 let mic = await AVCaptureDevice.requestAccess(for: .audio)
                 guard id == epoch else { return }
                 guard mic else { fail("請允許麥克風或改用文字。"); return }
-                if currentMode != engines.mode {
+                if currentMode != mode || currentEngine != selected {
                     whisper.cancel()
-                    currentMode = engines.mode
-                    whisper = VoicePipe(.whisper, mode: currentMode)
+                    currentMode = mode
+                    currentEngine = selected
+                    whisper = VoicePipe(selected, mode: mode)
                 }
-                whisper.prepare()
                 let engine = AVAudioEngine()
                 let node = engine.inputNode
                 let f = node.outputFormat(forBus: 0)
                 guard f.channelCount > 0, let capture = Capture(rate: f.sampleRate) else {
                     fail("沒有可用的輸入裝置。"); return
                 }
-                self.capture = capture
+                beginCapture(capture)
                 self.engine = engine
-                node.installTap(onBus: 0, bufferSize: 1024, format: f, block: captureTap(capture))
+                node.installTap(onBus: 0, bufferSize: 1024, format: f, block: captureTap(capture, detector, endpoint))
                 do { try engine.start() } catch { fail("無法開始錄音。"); return }
                 timeout = Task { [weak self] in
                     do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
@@ -146,13 +187,15 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             r.shouldReportPartialResults = true
             request = r
             self.engine = engine
-            input.installTap(onBus: 0, bufferSize: 1024, format: format, block: feed(r))
+            input.installTap(onBus: 0, bufferSize: 1024, format: format, block: feed(r, detector, endpoint))
             recognition = recognizer.recognitionTask(with: r) { [weak self] result, error in
                 let text = result?.bestTranscription.formattedString ?? ""
                 let final = result?.isFinal == true
                 DispatchQueue.main.async {
                     guard let self, self.epoch == id else { return }
-                    if final && !text.isEmpty {
+                    if final && self.monitor?.heard == false {
+                        self.fail("未偵測到說話，請重新錄音或改用文字。")
+                    } else if final && !text.isEmpty {
                         let send = self.received
                         self.stop()
                         send?(text, true, nil)
@@ -174,6 +217,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     func finish() {
         guard engine != nil else { return }
         closeInput()
+        if let monitor, !monitor.heard { fail("未偵測到說話，請重新錄音或改用文字。"); return }
         timeout?.cancel()
         if let capture {
             self.capture = nil
@@ -231,9 +275,10 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         epoch = UUID()
-        if let work {
-            work.cancel()
-            self.work = nil
+        monitor = nil
+        if capture != nil || work != nil {
+            work?.cancel()
+            work = nil
             whisper.cancel()
         }
         if let stream {
