@@ -80,7 +80,18 @@ final class DigitalRun {
 @MainActor
 func checkQwen(_ catalog: Catalog) async throws {
     let args = CommandLine.arguments
-    guard (args.count == 4 || (args.count == 5 && ["--omlx", "--expect-unavailable"].contains(args[4]))), args[1] == "--e2e-qwen", WhisperMode.available else { throw VoiceError.invalid }
+    guard args.count >= 4, args[1] == "--e2e-qwen", WhisperMode.available else { throw VoiceError.invalid }
+    let options = Array(args.dropFirst(4))
+    var mode = WhisperMode.cpu
+    var fixtures: URL?
+    if options.first == "--whisper" {
+        guard (2...3).contains(options.count), let selected = WhisperMode(rawValue: options[1]),
+              selected != .original else { throw VoiceError.invalid }
+        mode = selected
+        if options.count == 3 { fixtures = URL(fileURLWithPath: options[2], isDirectory: true) }
+    } else if !options.isEmpty && options != ["--omlx"] && options != ["--expect-unavailable"] {
+        throw VoiceError.invalid
+    }
     let fm = FileManager.default
     let output = URL(fileURLWithPath: args[3], isDirectory: true)
     try fm.createDirectory(at: output, withIntermediateDirectories: false)
@@ -97,21 +108,29 @@ func checkQwen(_ catalog: Catalog) async throws {
     defer { fixture.cancel() }
     let scripts = ["Hello, my name is Alex. I love playing tennis.", "What sport did I tell you I love playing?"]
     for (i, script) in scripts.enumerated() {
-        var data = try await fixture.call(Data(script.utf8), voice: 11, speed: 98)
-        data.append(Data(count: 2 * 24000 * 4))
         let url = output.appendingPathComponent("student-\(i+1).wav")
-        try DigitalRun.save(NativeAudio.buffer(data), to: url)
+        if let fixtures {
+            let source = fixtures.appendingPathComponent(url.lastPathComponent)
+            let info = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink == false,
+                  let size = info.fileSize, size < 2_000_000 else { throw VoiceError.invalid }
+            try fm.copyItem(at: source, to: url)
+        } else {
+            var data = try await fixture.call(Data(script.utf8), voice: 11, speed: 98)
+            data.append(Data(count: 2 * 24000 * 4))
+            try DigitalRun.save(NativeAudio.buffer(data), to: url)
+        }
         run.inputs.append(url)
     }
     fixture.cancel()
-    let asr = VoicePipe(.whisper, mode: .cpu)
+    let asr = VoicePipe(.whisper, mode: mode, traceBackend: true)
     let audio = Speech(whisper: asr, digital: run)
     audio.engines.active = [.kokoro]
     let p = Practice(catalog, store: store, audio: audio) { _,_ in throw VoiceError.invalid }
     defer { p.stop(); audio.releaseModels() }
     p.reset(catalog.lessons[0], catalog.coaches[0], .qwen)
-    if args.last == "--omlx" { p.switchHost(.omlx) }
-    if args.last == "--expect-unavailable" {
+    if options == ["--omlx"] { p.switchHost(.omlx) }
+    if options == ["--expect-unavailable"] {
         p.startContinuous()
         let limit = ProcessInfo.processInfo.systemUptime + 150
         while p.warning.isEmpty && ProcessInfo.processInfo.systemUptime < limit {
@@ -169,7 +188,8 @@ func checkQwen(_ catalog: Catalog) async throws {
     try await Task.sleep(nanoseconds: 1_000_000_000)
     guard !p.playing, !p.busy, !p.recording, run.opens == 3, run.replies.count == 2,
           p.lines.count == 5 else { throw VoiceError.failed }
-    let report: [String: Any] = ["turns": turns, "input": "Kokoro Adam WAV", "asr": "Whisper Tiny.en Q8 CPU",
+    let report: [String: Any] = ["turns": turns, "input": fixtures == nil ? "Kokoro Adam WAV" : "fixed WAV",
+        "uptimeOrigin": run.start, "backend": mode.rawValue, "asr": "Whisper Tiny.en Q8 " + mode.title,
         "tts": "Kokoro Heart", "render": "AVAudioEngine offline", "opens": run.opens,
         "cancelledWithoutPlayback": true, "restoredProgress": true]
     try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])

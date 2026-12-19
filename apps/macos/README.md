@@ -143,3 +143,16 @@ Splash 請用 Qwen4-35B-A3B-SC117-UD-Q4_K_M 作為 served-model-name，oMLX 請�
 測試會在暫存區安裝並驗證 Kokoro，以兩段合成 WAV 走停頓偵測、內建 Whisper CPU、Qwen4 和 Kokoro 分句，再由 AVAudioEngine 離線輸出。第二輪須回想第一輪的運動。驗收也包含回聽辨識、下一輪收音順序、獨立進度還原與取消。成功才寫入 report.json。保留四個 WAV 供檢查。模型回答有變異，單字命中率只檢查詞彙覆蓋。此測試不開視窗、不開麥克風、不播出聲音，不衡量硬體延遲或實時播放緩衝。
 
 在輸出目錄後加上 `--omlx` 可單獨指定 oMLX。另一次測試可在 Splash 已停止且 8001 埠空置時加上 `--expect-unavailable`，確認生成失敗會保留轉錄、停止連續收音且不播放。此負向測試以結束碼與 PASS 訊息驗收。
+
+### 使用相同 WAV 比較 Qwen4 語音對話的 Whisper 後端
+
+在上述數位測試的輸出目錄參數之後，可選擇加上 `--whisper cpu`、`--whisper coreml`、`--whisper metal` 或 `--whisper both`。可再指定先前輸出的目錄，以重用 student-1.wav 和 student-2.wav。數位測試拒絕回退，若指定後端未能啟動便失敗。一般 App 的 CPU 回退政策不變。
+
+在專案根目錄執行下列指令。需有已載入 Qwen4 的本機 Splash，並先確認 8001 埠由自己啟動的服務使用。輸出需為新目錄。Python 僅使用標準函式庫，記憶體取樣使用 macOS libproc。
+
+```sh
+server_pid="$(/usr/sbin/lsof -nP -t -iTCP:8001 -sTCP:LISTEN)"
+python3 apps/macos/benchmark-qwen.py "$exe" kokoro-int8-multi-lang-v1_0.tbz ./comparison-01 "$server_pid"
+```
+
+fixtures 先產生一組 WAV 並暖機，排除於統計。四組順序交錯，每個後端各占一次第一至第四順位。每個 App 程序完成兩輪、回聽、進度與取消測試。程式核對後端啟動訊息和測試音檔。記憶體原始資料每列是系統 uptime、App 程序樹、Splash 程序樹。各 PID 依序記錄名稱、RSS 位元組與 physical footprint 位元組。以 report.json 的 uptimeOrigin 加上第一輪 listen 至第二輪 reopened 界定對話區間。先在每個取樣點加總各程序，再對時間取峰值。RSS 可能重複計入共享頁，footprint 也不代表整機或獨立 GPU 的用量。

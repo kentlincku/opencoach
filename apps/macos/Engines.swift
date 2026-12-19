@@ -229,6 +229,7 @@ enum WhisperMode: String, CaseIterable {
 final class VoicePipe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "OpenCoach.inference", qos: .userInitiated)
     private let lock = NSLock()
+    private let traceBackend: Bool
     private let mode: WhisperMode
     private let kind: Engine
     private let directory: URL
@@ -285,7 +286,8 @@ final class VoicePipe: @unchecked Sendable {
     private var reader: FileHandle?
     private var writer: FileHandle?
 
-    init(_ kind: Engine, directory: URL? = nil, mode: WhisperMode = .original) {
+    init(_ kind: Engine, directory: URL? = nil, mode: WhisperMode = .original, traceBackend: Bool = false) {
+        self.traceBackend = traceBackend
         self.mode = mode
         self.kind = kind
         self.directory = directory ?? kind.pack.location
@@ -334,7 +336,7 @@ final class VoicePipe: @unchecked Sendable {
         let input = Pipe(), output = Pipe()
         p.standardInput = input
         p.standardOutput = output
-        p.standardError = FileHandle.nullDevice
+        p.standardError = traceBackend ? FileHandle.standardError : FileHandle.nullDevice
         lock.lock()
         defer { lock.unlock() }
         guard generation == id else { throw VoiceError.stopped }

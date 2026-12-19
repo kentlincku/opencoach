@@ -153,7 +153,6 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                 guard let capture = Capture(rate: file.processingFormat.sampleRate), let detector else {
                     throw VoiceError.invalid
                 }
-                currentMode = .cpu
                 beginCapture(capture)
                 let tap = captureTap(capture, detector, endpoint)
                 try digital.feed(file, into: tap)
@@ -255,7 +254,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                     do {
                         output = try await whisper.call(input)
                     } catch {
-                        guard epoch == id, !Task.isCancelled,
+                        guard digital == nil, epoch == id, !Task.isCancelled,
                               currentMode != .original, currentMode != .cpu else { throw error }
                         // Keep PCM in memory. Only retry the same utterance once.
                         currentMode = .cpu
