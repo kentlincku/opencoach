@@ -23,7 +23,7 @@ func checkQueue() async throws {
             rendered.append(part)
             if broken && rendered.count == 2 { throw VoiceError.failed }
             return pcm
-        }, enqueue: { _, done in callbacks.append(done) },
+        }, enqueue: { _, _, done in callbacks.append(done) },
            finished: { endings.append($0) })
     }
     func wait(_ ready: () -> Bool) async throws {
@@ -61,7 +61,7 @@ func checkQueue() async throws {
     var resume: CheckedContinuation<AVAudioPCMBuffer, Never>?
     let cancelled = KokoroStream(text, synthesize: { _ in
         await withCheckedContinuation { resume = $0 }
-    }, enqueue: { _, _ in preconditionFailure("cancelled PCM") },
+    }, enqueue: { _, _, _ in preconditionFailure("cancelled PCM") },
        finished: { _ in preconditionFailure("cancelled completion") })
     cancelled.pump()
     try await wait { resume != nil }
@@ -77,6 +77,56 @@ func checkQueue() async throws {
     late.stop()
     callbacks.forEach { $0() }
     precondition(endings.count == 1 && rendered.count == 2)
+    var fast = PlaybackBudget()
+    let immediate = fast.record(cost: 0.3, duration: 2, words: 6, now: 0, first: true, more: true)
+    precondition(immediate == 0 && !fast.allows(count: 2, words: 6, now: 0))
+    var single = PlaybackBudget()
+    let solo = single.record(cost: 3, duration: 2, words: 6, now: 0, first: true, more: false)
+    precondition(solo == 0)
+
+    var time = 0.0
+    var leads = [Double]()
+    func delayed(fail: Bool, pause: Bool = false) -> KokoroStream {
+        time = 0
+        callbacks.removeAll()
+        leads.removeAll()
+        endings.removeAll()
+        return KokoroStream(text + " Fourth sentence.", clock: { time }, synthesize: { _ in
+            if pause && leads.count == 2 {
+                return await withCheckedContinuation { resume = $0 }
+            }
+            time += 0.17
+            if fail && leads.count == 1 { throw VoiceError.failed }
+            return pcm
+        }, enqueue: { _, lead, done in
+            leads.append(lead)
+            callbacks.append(done)
+        }, finished: { endings.append($0) })
+    }
+    let slow = delayed(fail: false)
+    slow.pump()
+    try await wait { leads.count >= 3 }
+    precondition(leads == [0.25, 0, 0])
+    slow.stop()
+    callbacks.forEach { $0() }
+    precondition(endings.isEmpty)
+    resume = nil
+    let earlyStop = delayed(fail: false, pause: true)
+    earlyStop.pump()
+    try await wait { resume != nil }
+    precondition(leads == [0.25, 0] && time < 0.17 + leads[0])
+    earlyStop.stop()
+    resume?.resume(returning: pcm)
+    callbacks.forEach { $0() }
+    await Task.yield()
+    precondition(endings.isEmpty && leads.count == 2)
+    let partial = delayed(fail: true)
+    partial.pump()
+    try await wait { time >= 0.33 }
+    precondition(endings.isEmpty && leads == [0.25])
+    callbacks[0]()
+    precondition(endings == ["Second sentence! Third sentence? Fourth sentence."])
+    print("PASS: adaptive limit, startup cap, single sentence, stop and fallback during lead")
     print("PASS: segmentation, bounded prefetch, drain, failure suffix, cancellation, late playback")
 }
 
@@ -112,40 +162,50 @@ func checkStreaming() async throws {
     _ = try await synth("Ready to practice?")
     let now = { ProcessInfo.processInfo.systemUptime }
     for round in 1...3 {
-        var start = now()
-        let whole = try await synth(text)
-        print("WHOLE", round, now() - start, Double(whole.frameLength) / 24000)
-        var due = 0.0
-        var gap = 0.0
-        var times = [Double]()
-        var durations = [Double]()
-        var finished = false
-        var fallback = false
-        start = now()
-        let stream = KokoroStream(text, synthesize: synth, enqueue: { buffer, played in
-            let ready = now() - start
-            let duration = Double(buffer.frameLength) / 24000
-            if !times.isEmpty { gap += max(0, ready - due) }
-            times.append(ready)
-            durations.append(duration)
-            due = max(due, ready) + duration
-            let delay = due - ready
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
-                played()
+        for adaptive in (round == 2 ? [true, false] : [false, true]) {
+            let start = now()
+            var queued = 0
+            var peak = 0
+            var onset = 0.0
+            var due = 0.0
+            var gap = 0.0
+            var times = [Double]()
+            var durations = [Double]()
+            var finished = false
+            var fallback = false
+            let stream = KokoroStream(text, adaptive: adaptive, synthesize: synth, enqueue: { buffer, lead, played in
+                let ready = now() - start
+                let duration = Double(buffer.frameLength) / 24000
+                if times.isEmpty {
+                    onset = ready + lead
+                    due = onset
+                } else { gap += max(0, ready - due) }
+                let bytes = Int(buffer.frameLength) * MemoryLayout<Float>.size
+                queued += bytes
+                peak = max(peak, queued)
+                times.append(ready)
+                durations.append(duration)
+                due = max(due, ready) + duration
+                let delay = due - ready
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
+                    queued -= bytes
+                    played()
+                }
+            }, finished: { suffix in
+                fallback = suffix != nil
+                finished = true
+            })
+            stream.pump()
+            while !finished && now() - start < 90 {
+                try await Task.sleep(nanoseconds: 10_000_000)
             }
-        }, finished: { suffix in
-            fallback = suffix != nil
-            finished = true
-        })
-        stream.pump()
-        while !finished && now() - start < 90 {
-            try await Task.sleep(nanoseconds: 10_000_000)
+            guard finished, !fallback, times.count == 3 else {
+                stream.stop()
+                throw VoiceError.failed
+            }
+            print(adaptive ? "ADAPT" : "FIXED", round, "ready", times, "duration", durations,
+                  "onset", onset, "predictedGap", gap, "peakBytes", peak)
         }
-        guard finished, !fallback, times.count == 3 else {
-            stream.stop()
-            throw VoiceError.failed
-        }
-        print("STREAM", round, "ready", times, "duration", durations, "predictedGap", gap)
     }
 }

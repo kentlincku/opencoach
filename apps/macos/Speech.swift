@@ -54,8 +54,8 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         stream = KokoroStream(text, synthesize: { [kokoro] part in
             let data = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
             return try NativeAudio.buffer(data)
-        }, enqueue: { pcm, played in
-            try player.enqueue(pcm, played: played)
+        }, enqueue: { pcm, lead, played in
+            try player.enqueue(pcm, lead: lead, played: played)
         }, finished: { [weak self] remaining in
             guard let self, self.epoch == id else { return }
             self.playback?.stop()

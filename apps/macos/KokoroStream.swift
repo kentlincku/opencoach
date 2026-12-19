@@ -47,24 +47,56 @@ enum SpeechSegments {
     }
 }
 
-// One producer, at most two outstanding segments including the in-flight call.
+// Relearn throughput for each utterance. All deadlines use the monotonic clock.
+struct PlaybackBudget {
+    var adaptive = true
+    private(set) var end = 0.0
+    private(set) var ratio = 0.0
+    private var secondsPerWord = 0.0
+
+    mutating func record(cost: Double, duration: Double, words: Int, now: Double,
+                         first: Bool, more: Bool) -> Double {
+        let weight = first ? 1.0 : 0.6
+        ratio += weight * (cost / duration - ratio)
+        secondsPerWord += weight * (duration / Double(max(1, words)) - secondsPerWord)
+        let lead = adaptive && first && more ? min(0.25, max(0, (ratio - 0.62) * 0.7)) : 0
+        end = max(end, now + lead) + duration
+        return lead
+    }
+
+    func allows(count: Int, words: Int, now: Double) -> Bool {
+        if count < 2 { return true }
+        guard adaptive, count == 2 else { return false }
+        // Leave headroom for variance, without stockpiling long buffers.
+        let estimate = secondsPerWord * Double(words) * ratio
+        return end - now < min(4, 0.08 + 1.5 * estimate)
+    }
+}
+
+// One producer, at most three outstanding segments including the in-flight call.
 // No audio is submitted until the full reply has passed the language policy.
 @MainActor
 final class KokoroStream {
     typealias Synthesize = (String) async throws -> AVAudioPCMBuffer
-    typealias Enqueue = (AVAudioPCMBuffer, @escaping () -> Void) throws -> Void
+    typealias Enqueue = (AVAudioPCMBuffer, Double, @escaping () -> Void) throws -> Void
     private let parts: [String]
     private let synthesize: Synthesize
     private let enqueue: Enqueue
     private let finished: (String?) -> Void
+    private var budget = PlaybackBudget()
+    private let clock: () -> Double
     private var next = 0
     private var pending = Set<Int>()
     private var task: Task<Void, Never>?
     private var failed = false
     private var closed = false
 
-    init(_ text: String, synthesize: @escaping Synthesize, enqueue: @escaping Enqueue,
+    init(_ text: String, adaptive: Bool = true,
+         clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+         synthesize: @escaping Synthesize, enqueue: @escaping Enqueue,
          finished: @escaping (String?) -> Void) {
+        budget.adaptive = adaptive
+        self.clock = clock
         parts = SpeechSegments.split(text)
         self.synthesize = synthesize
         self.enqueue = enqueue
@@ -86,15 +118,22 @@ final class KokoroStream {
             finished(failed ? parts[next...].joined(separator: " ") : nil)
             return
         }
-        guard pending.count < 2 else { return }
+        let words = parts[next].split(separator: " ").count
+        guard budget.allows(count: pending.count, words: words, now: clock()) else { return }
         let index = next
         task = Task { [weak self] in
             guard let self, !self.closed else { return }
             do {
+                let start = self.clock()
                 let pcm = try await self.synthesize(self.parts[index])
                 guard !self.closed, !Task.isCancelled else { return }
+                let now = self.clock()
+                guard pcm.frameLength > 0 else { throw VoiceError.failed }
+                let lead = self.budget.record(cost: now - start,
+                    duration: Double(pcm.frameLength) / pcm.format.sampleRate,
+                    words: words, now: now, first: index == 0, more: index + 1 < self.parts.count)
                 self.pending.insert(index)
-                try self.enqueue(pcm) { [weak self] in
+                try self.enqueue(pcm, lead) { [weak self] in
                     guard let self, self.pending.remove(index) != nil else { return }
                     self.pump()
                 }
@@ -121,7 +160,7 @@ final class SentencePlayer {
 
     init(offline: Bool = false) { self.offline = offline }
 
-    func enqueue(_ pcm: AVAudioPCMBuffer, played: @escaping () -> Void) throws {
+    func enqueue(_ pcm: AVAudioPCMBuffer, lead: Double = 0, played: @escaping () -> Void) throws {
         if !started {
             engine.attach(node)
             if offline {
@@ -135,7 +174,12 @@ final class SentencePlayer {
         }
         if !started {
             started = true
-            node.play()
+            if lead > 0 {
+                let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
+                node.play(at: AVAudioTime(hostTime: host))
+            } else {
+                node.play()
+            }
         }
     }
 
