@@ -5,8 +5,19 @@ private func feed(_ request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNo
     { buffer, _ in request.append(buffer) }
 }
 
+private func captureTap(_ capture: Capture) -> AVAudioNodeTapBlock {
+    { buffer, _ in capture.append(buffer) }
+}
+
 @MainActor
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
+    let engines = Engines()
+    private let whisper = VoicePipe(.whisper)
+    private let kokoro = VoicePipe(.kokoro)
+    private var capture: Capture?
+    private var work: Task<Void, Never>?
+    private var playback: AVAudioEngine?
+    private var player: AVAudioPlayerNode?
     var capturing: Bool { engine != nil }
     private var engine: AVAudioEngine?
     private var recognizer: SFSpeechRecognizer?
@@ -26,6 +37,43 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     func play(_ text: String, coach: Coach, ended: @escaping () -> Void) {
         stop()
         self.ended = ended
+        if engines.active.contains(.kokoro), let sid = NativeAudio.ids[coach.id] {
+            let id = epoch
+            work = Task { [self] in
+                do {
+                    let data = try await kokoro.call(Data(text.utf8), voice: sid, speed: UInt32((coach.rate * 100).rounded()))
+                    guard epoch == id else { return }
+                    let buffer = try NativeAudio.buffer(data)
+                    let output = AVAudioEngine()
+                    let node = AVAudioPlayerNode()
+                    output.attach(node)
+                    output.connect(node, to: output.mainMixerNode, format: buffer.format)
+                    try output.start()
+                    playback = output
+                    player = node
+                    node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self, self.epoch == id else { return }
+                            self.playback?.stop()
+                            self.player = nil
+                            self.playback = nil
+                            self.ended?()
+                            self.ended = nil
+                        }
+                    }
+                    node.play()
+                    work = nil
+                } catch {
+                    guard epoch == id else { return }
+                    engines.message = "Kokoro 無法朗讀，本次使用系統語音。"
+                    work = nil
+                    systemPlay(text, coach)
+                }
+            }
+        } else { systemPlay(text, coach) }
+    }
+
+    private func systemPlay(_ text: String, _ coach: Coach) {
         let u = AVSpeechUtterance(string: text)
         let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         u.voice = coach.names.lazy.compactMap { name in voices.first { $0.name == name } }.first
@@ -50,6 +98,26 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         received = callback
         let id = epoch
         Task { [self] in
+            if engines.active.contains(.whisper) {
+                let mic = await AVCaptureDevice.requestAccess(for: .audio)
+                guard id == epoch else { return }
+                guard mic else { fail("請允許麥克風或改用文字。"); return }
+                let engine = AVAudioEngine()
+                let node = engine.inputNode
+                let f = node.outputFormat(forBus: 0)
+                guard f.channelCount > 0, let capture = Capture(rate: f.sampleRate) else {
+                    fail("沒有可用的輸入裝置。"); return
+                }
+                self.capture = capture
+                self.engine = engine
+                node.installTap(onBus: 0, bufferSize: 1024, format: f, block: captureTap(capture))
+                do { try engine.start() } catch { fail("無法開始錄音。"); return }
+                timeout = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+                    self?.finish()
+                }
+                return
+            }
             let allowed = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
             }
@@ -101,6 +169,28 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         guard engine != nil else { return }
         closeInput()
         timeout?.cancel()
+        if let capture {
+            self.capture = nil
+            let id = epoch
+            work = Task {
+                do {
+                    let input = try await Task.detached { try capture.input() }.value
+                    guard epoch == id else { return }
+                    let output = try await whisper.call(input)
+                    guard epoch == id else { return }
+                    let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { throw VoiceError.silence }
+                    let send = received
+                    received = nil
+                    work = nil
+                    send?(text, true, nil)
+                } catch {
+                    guard epoch == id else { return }
+                    fail("Whisper 未取得文字，請重錄、切換系統辨識或輸入文字。")
+                }
+            }
+            return
+        }
         timeout = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
             self?.fail("辨識逾時，請確認文字後重送。")
@@ -123,6 +213,17 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         epoch = UUID()
+        if let work {
+            work.cancel()
+            self.work = nil
+            whisper.cancel()
+            kokoro.cancel()
+        }
+        player?.stop()
+        playback?.stop()
+        player = nil
+        playback = nil
+        capture = nil
         timeout?.cancel()
         timeout = nil
         received = nil

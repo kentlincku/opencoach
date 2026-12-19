@@ -9,6 +9,7 @@ exe="$app/Contents/MacOS/OpenCoach"
 resources="$app/Contents/Resources"
 mkdir -p "$resources" "$app/Contents/MacOS" "$out/AppIcon.iconset"
 cp apps/macos/Info.plist "$app/Contents/"
+bash apps/macos/build-worker.sh "$out" "$app"
 for size in 16 32 128 256 512; do
   cp "build/icons/${size}x${size}.png" "$out/AppIcon.iconset/icon_${size}x${size}.png"
   n=$((size*2))

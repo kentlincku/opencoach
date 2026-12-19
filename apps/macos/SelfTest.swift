@@ -49,3 +49,43 @@ func checkModel(_ data: Catalog) async throws {
     }
     print("PASS: local Apple model returned an English turn")
 }
+
+import AVFoundation
+
+func checkVoice(_ data: Catalog) async throws {
+    guard let index = CommandLine.arguments.firstIndex(of: "--check-voice"),
+          CommandLine.arguments.count == index + 3 else { throw VoiceError.invalid }
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let asr = Engine.whisper.pack, tts = Engine.kokoro.pack
+    let a = try asr.install(folder.appendingPathComponent(asr.folder + ".tbz"), under: scratch)
+    let b = try tts.install(folder.appendingPathComponent(tts.folder + ".tbz"), under: scratch)
+    let w = VoicePipe(.whisper, directory: a), k = VoicePipe(.kokoro, directory: b)
+    defer { w.cancel(); k.cancel() }
+    let file = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[index + 2]))
+    let sample = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+    try file.read(into: sample)
+    let capture = Capture(rate: sample.format.sampleRate)!
+    capture.append(sample)
+    let known = String(decoding: try await w.call(capture.input()), as: UTF8.self)
+    guard known.lowercased().contains("after early nightfall") else { throw VoiceError.failed }
+    print("PASS: Whisper reference audio")
+    let sentence = "Hello, my name is Alex. I would like a cup of coffee please."
+    for coach in data.coaches {
+        let voice = NativeAudio.ids[coach.id]!
+        let buffer = try NativeAudio.buffer(try await k.call(Data(sentence.utf8), voice: voice,
+                                                              speed: UInt32((coach.rate * 100).rounded())))
+        let audio = Capture(rate: buffer.format.sampleRate)!
+        audio.append(buffer)
+        let result = String(decoding: try await w.call(audio.input()), as: UTF8.self)
+        let score = coach_v1_score(sentence, result)
+        print("Round trip", coach.name, score, result)
+        guard score >= 75 else { throw VoiceError.failed }
+    }
+    try Data("broken".utf8).write(to: b.appendingPathComponent("voices.bin"))
+    do {
+        try tts.verify(b)
+        throw VoiceError.failed
+    } catch VoiceError.invalid { print("PASS: rejects altered voices.bin") }
+}

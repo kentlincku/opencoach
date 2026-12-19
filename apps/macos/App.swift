@@ -3,11 +3,13 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
-        if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
+        if CommandLine.arguments.contains("--check-voice") || CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
             Task { @MainActor in
                 do {
                     let data = try Catalog.load()
-                    if CommandLine.arguments.contains("--check-model") {
+                    if CommandLine.arguments.contains("--check-voice") {
+                        try await checkVoice(data)
+                    } else if CommandLine.arguments.contains("--check-model") {
                         try await checkModel(data)
                     } else {
                         await selfTest(data)
@@ -87,6 +89,8 @@ struct PracticeView: View {
                         }.buttonStyle(.plain).disabled(!p.unlocked(item))
                     }
                 }
+                EnginePanel(engines: p.audio.engines)
+                    .disabled(p.busy || p.recording || p.playing)
                 Label("語音與文字都留在本機", systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary)
             }.padding(16).navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 310)
         } detail: {
@@ -154,4 +158,35 @@ struct PracticeView: View {
         }
     }
     private var usable: Bool { p.mode == .repeatLine || p.hasModel }
+}
+
+struct EnginePanel: View {
+    @ObservedObject var engines: Engines
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Divider()
+            Text("本機語音").font(.headline)
+            ForEach(Engine.allCases, id: \.self) { e in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(e.label).fontWeight(.medium)
+                        Spacer()
+                        if engines.installing.contains(e) {
+                            ProgressView().controlSize(.small)
+                        } else if engines.ready.contains(e) {
+                            Toggle(e.label, isOn: Binding(get: { engines.active.contains(e) },
+                                                          set: { engines.choose(e, $0) }))
+                                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        } else {
+                            Button("下載 \(e.pack.bytes / 1048576) MiB") { engines.install(e) }
+                                .controlSize(.small).disabled(!engines.supported)
+                        }
+                    }
+                    Text(engines.active.contains(e) ? "INT8 · 裝置端" : "使用系統語音 · " + e.license)
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+            }
+            if !engines.message.isEmpty { Text(engines.message).font(.caption).foregroundStyle(.orange) }
+        }.task { await engines.load() }
+    }
 }
