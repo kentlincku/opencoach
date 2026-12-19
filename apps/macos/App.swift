@@ -3,15 +3,18 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
-        if CommandLine.arguments.contains("--check-voice") || CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
+        if CommandLine.arguments.contains("--check-stream") || CommandLine.arguments.contains("--check-voice") || CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--check-model") {
             Task { @MainActor in
                 do {
                     let data = try Catalog.load()
-                    if CommandLine.arguments.contains("--check-voice") {
+                    if CommandLine.arguments.contains("--check-stream") {
+                        try await checkStreaming()
+                    } else if CommandLine.arguments.contains("--check-voice") {
                         try await checkVoice(data)
                     } else if CommandLine.arguments.contains("--check-model") {
                         try await checkModel(data)
                     } else {
+                        try await checkQueue()
                         await selfTest(data)
                     }
                     exit(0)

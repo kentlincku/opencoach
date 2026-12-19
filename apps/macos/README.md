@@ -77,3 +77,21 @@ for mode in cpu coreml metal both; do
 done
 python3 apps/macos/accelerator/benchmark.py "$app" /path/to/test_wavs int8 --int8-dir /path/to/verified-int8
 ```
+
+## 0.4.0 Kokoro 分句播放
+
+啟用 Kokoro 後，教練回答和「聽示範」共用同一條分句播放路徑，無須重新下載音色或權重。完整回覆仍須通過語言檢查。模型回傳逐句 PCM，首段就緒即送進播放器，後續句子和目前播放的句子可同時處理。這是句段層級串流，單一句子內仍須等該段合成完畢。
+
+- 以英文句尾、引號和空白判斷邊界，處理常見稱謂、縮寫、小數和時間。超過 14 個以空白分隔的詞時優先在附近子句分段。規則可能未涵蓋所有英文縮寫。
+- 只使用一個 Kokoro 程序、一條播放管線。播放中、已排程和正在合成的片段合計最多兩段。收到最後一段的播放完成通知後才結束這次朗讀。合成趕不上播放時仍可能有間隙。
+- 取消、切換教練、重新開始都會停止目前工作並清空佇列。若中途合成失敗，等排入播放器的片段播完後，才以系統語音朗讀未排入的剩餘文字。
+
+### 驗證
+
+```sh
+exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
+"$exe" --self-test
+"$exe" --check-stream /path/to/kokoro-int8-multi-lang-v1_0.tbz
+```
+
+第一項不需要模型，測分句、佇列上限、重複回呼、取消和錯誤回退。第二項先用 AVAudioEngine 離線渲染檢查相鄰緩衝區，再使用現有模型驗證流程與真實 Kokoro 比較三輪整段及分句合成，不會播放出聲。WHOLE 為整段就緒時間與音訊時長。STREAM 的 ready 是各段就緒時間，duration 是片段時長，predictedGap 依就緒時間及 24 kHz 播放時鐘估計供應不及的空檔。時間單位為秒，沒有計入 LLM、模型下載、裝置啟動及喇叭延遲。

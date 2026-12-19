@@ -17,8 +17,8 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private let kokoro = VoicePipe(.kokoro)
     private var capture: Capture?
     private var work: Task<Void, Never>?
-    private var playback: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
+    private var playback: SentencePlayer?
+    private var stream: KokoroStream?
     var capturing: Bool { engine != nil }
     private var engine: AVAudioEngine?
     private var recognizer: SFSpeechRecognizer?
@@ -38,40 +38,39 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     func play(_ text: String, coach: Coach, ended: @escaping () -> Void) {
         stop()
         self.ended = ended
-        if engines.active.contains(.kokoro), let sid = NativeAudio.ids[coach.id] {
-            let id = epoch
-            work = Task { [self] in
-                do {
-                    let data = try await kokoro.call(Data(text.utf8), voice: sid, speed: UInt32((coach.rate * 100).rounded()))
-                    guard epoch == id else { return }
-                    let buffer = try NativeAudio.buffer(data)
-                    let output = AVAudioEngine()
-                    let node = AVAudioPlayerNode()
-                    output.attach(node)
-                    output.connect(node, to: output.mainMixerNode, format: buffer.format)
-                    try output.start()
-                    playback = output
-                    player = node
-                    node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                        DispatchQueue.main.async {
-                            guard let self, self.epoch == id else { return }
-                            self.playback?.stop()
-                            self.player = nil
-                            self.playback = nil
-                            self.ended?()
-                            self.ended = nil
-                        }
-                    }
-                    node.play()
-                    work = nil
-                } catch {
-                    guard epoch == id else { return }
-                    engines.message = "Kokoro 無法朗讀，本次使用系統語音。"
-                    work = nil
-                    systemPlay(text, coach)
-                }
+        guard coach_v1_english(text) else {
+            self.ended = nil
+            ended()
+            return
+        }
+        guard engines.active.contains(.kokoro), let sid = NativeAudio.ids[coach.id] else {
+            systemPlay(text, coach)
+            return
+        }
+        let id = epoch
+        let player = SentencePlayer()
+        playback = player
+        let speed = UInt32((coach.rate * 100).rounded())
+        stream = KokoroStream(text, synthesize: { [kokoro] part in
+            let data = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
+            return try NativeAudio.buffer(data)
+        }, enqueue: { pcm, played in
+            try player.enqueue(pcm, played: played)
+        }, finished: { [weak self] remaining in
+            guard let self, self.epoch == id else { return }
+            self.playback?.stop()
+            self.playback = nil
+            self.stream = nil
+            if let remaining {
+                self.engines.message = "Kokoro 合成中斷，剩餘內容改用系統語音。"
+                self.systemPlay(remaining, coach)
+            } else {
+                let notify = self.ended
+                self.ended = nil
+                notify?()
             }
-        } else { systemPlay(text, coach) }
+        })
+        stream?.pump()
     }
 
     private func systemPlay(_ text: String, _ coach: Coach) {
@@ -236,11 +235,13 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             work.cancel()
             self.work = nil
             whisper.cancel()
+        }
+        if let stream {
+            stream.stop()
+            self.stream = nil
             kokoro.cancel()
         }
-        player?.stop()
         playback?.stop()
-        player = nil
         playback = nil
         capture = nil
         timeout?.cancel()
