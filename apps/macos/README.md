@@ -47,3 +47,33 @@ exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
 ## 範圍
 
 Rust v1 已承接輪次有效性、英文過濾與跟讀計分。Swift 仍持有課程狀態及對話歷史。教練編輯、課程匯入匯出、舊資料搬移、外部 LLM、其他 Whisper 尺寸與連續免按鍵收音尚未移植。請保留原版。設計與完整驗收見 [原生架構](../../docs/proposals/native-core-architecture.md)。
+
+## 0.3.0 原生加速預覽版
+
+Apple Silicon macOS 13.4 起，側欄「推論模式」可切換以下選項。加速版內附固定版本的 Tiny.en 權重，可直接使用，不必先下載舊 INT8 模型。使用者若曾明確選用舊引擎或關閉舊模型，更新時保留原選擇。切換不會刪除既有下載或複製舊模型。
+
+| 選項 | 編碼 | 解碼 |
+|---|---|---|
+| Core ML + CPU | Core ML，系統自動安排硬體 | CPU |
+| Metal | whisper.cpp 的 Metal 後端 | Metal 後端 |
+| Core ML + Metal | Core ML | Metal 後端 |
+| CPU · Q8 | CPU | CPU |
+| 系統或已下載的 INT8 | 原 Apple 或 ONNX 辨識流程 | 沿用原設定 |
+
+Metal 模式允許運算圖內部分操作留在 CPU。Core ML 的編碼器使用獨立的浮點權重，不能由啟用 Core ML 推論出一定使用 Neural Engine。其他路徑與解碼器共用一份 Q8_0 GGML 資料。第一次使用可能有數秒的模型準備時間。錄音授權後才預熱，不會在 App 開啟時載入。
+
+獨立的 WhisperAccelerator.app 使用 macOS App Sandbox，未要求網路與個人檔案存取權。模型隨程式碼簽署，外部不能指定模型路徑。只接受最長 30 秒的單聲道 16 kHz PCM。無法啟用選定後端時，宿主在同輪仍有效時最多改用內附的 CPU Q8 模型重試一次，並在側欄顯示變更。取消過的工作不重送。Kokoro 與舊版 Whisper INT8 仍使用既有隔離程序。
+
+### 加速版建置與效能重測
+
+另需 CMake 3.31，建置會核對 whisper.cpp、GGML 權重和 Core ML 封存檔的 SHA-256。可用 WHISPER_ARCHIVES 指定包含固定檔名的來源快取，詳見 accelerator/build.sh。以 OPENCOACH_ACCELERATED=0 在全新輸出目錄建置可略過加速包。
+
+下列腳本只需 Python 標準函式庫作量測，不屬於 App 執行依賴。使用 models.json 中 Whisper 封存檔的 test_wavs 目錄，先量一次含啟動的請求，再交替重播兩段錄音，分別啟動每種模式，避免共用程序的峰值互相污染。
+
+```sh
+app=".build/mac-native/OpenCoach Native.app"
+for mode in cpu coreml metal both; do
+  python3 apps/macos/accelerator/benchmark.py "$app" /path/to/test_wavs "$mode"
+done
+python3 apps/macos/accelerator/benchmark.py "$app" /path/to/test_wavs int8 --int8-dir /path/to/verified-int8
+```

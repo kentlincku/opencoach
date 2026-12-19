@@ -12,7 +12,8 @@ private func captureTap(_ capture: Capture) -> AVAudioNodeTapBlock {
 @MainActor
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     let engines = Engines()
-    private let whisper = VoicePipe(.whisper)
+    private var whisper = VoicePipe(.whisper)
+    private var currentMode = WhisperMode.original
     private let kokoro = VoicePipe(.kokoro)
     private var capture: Capture?
     private var work: Task<Void, Never>?
@@ -98,10 +99,16 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         received = callback
         let id = epoch
         Task { [self] in
-            if engines.active.contains(.whisper) {
+            if engines.mode != .original || engines.active.contains(.whisper) {
                 let mic = await AVCaptureDevice.requestAccess(for: .audio)
                 guard id == epoch else { return }
                 guard mic else { fail("請允許麥克風或改用文字。"); return }
+                if currentMode != engines.mode {
+                    whisper.cancel()
+                    currentMode = engines.mode
+                    whisper = VoicePipe(.whisper, mode: currentMode)
+                }
+                whisper.prepare()
                 let engine = AVAudioEngine()
                 let node = engine.inputNode
                 let f = node.outputFormat(forBus: 0)
@@ -176,7 +183,19 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                 do {
                     let input = try await Task.detached { try capture.input() }.value
                     guard epoch == id else { return }
-                    let output = try await whisper.call(input)
+                    let output: Data
+                    do {
+                        output = try await whisper.call(input)
+                    } catch {
+                        guard epoch == id, !Task.isCancelled,
+                              currentMode != .original, currentMode != .cpu else { throw error }
+                        // Keep PCM in memory. Only retry the same utterance once.
+                        currentMode = .cpu
+                        engines.mode = .cpu
+                        engines.message = "加速失敗，已切換至本機 Q8 CPU。可手動重新選擇。"
+                        whisper = VoicePipe(.whisper, mode: .cpu)
+                        output = try await whisper.call(input)
+                    }
                     guard epoch == id else { return }
                     let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { throw VoiceError.silence }

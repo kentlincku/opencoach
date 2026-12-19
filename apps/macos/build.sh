@@ -10,6 +10,12 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources" "$app/Contents/MacOS" "$out/AppIcon.iconset"
 cp apps/macos/Info.plist "$app/Contents/"
 bash apps/macos/build-worker.sh "$out" "$app"
+if [[ "${OPENCOACH_ACCELERATED:-1}" == 1 ]]; then
+    bash apps/macos/accelerator/build.sh "$out" "$app"
+elif [[ -e "$app/Contents/Helpers/WhisperAccelerator.app" ]]; then
+    echo "Use a separate output directory for the slim build." >&2
+    exit 1
+fi
 for size in 16 32 128 256 512; do
   cp "build/icons/${size}x${size}.png" "$out/AppIcon.iconset/icon_${size}x${size}.png"
   n=$((size*2))

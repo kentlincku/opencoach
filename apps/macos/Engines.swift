@@ -97,7 +97,41 @@ struct Pack: Decodable {
     }
 }
 
+enum WhisperMode: String, CaseIterable {
+    case coreml, metal, both, cpu, original
+    var title: String {
+        switch self {
+        case .coreml: return "Core ML + CPU"
+        case .metal: return "Metal"
+        case .both: return "Core ML + Metal"
+        case .cpu: return "CPU · Q8"
+        case .original: return "系統或已下載的 INT8"
+        }
+    }
+    static let executable = Bundle.main.bundleURL.appendingPathComponent(
+        "Contents/Helpers/WhisperAccelerator.app/Contents/MacOS/WhisperAccelerator")
+    static var available: Bool {
+        if #available(macOS 13.4, *) {
+            return FileManager.default.isExecutableFile(atPath: executable.path)
+        }
+        return false
+    }
+}
+
 @MainActor final class Engines: ObservableObject {
+    @Published var mode: WhisperMode = {
+        guard WhisperMode.available else { return .original }
+        let defaults = UserDefaults.standard
+        if let name = defaults.string(forKey: "whisperMode"), let mode = WhisperMode(rawValue: name) {
+            return mode
+        }
+        return defaults.object(forKey: "whisper") == nil ? .coreml : .original
+    }() {
+        didSet {
+            UserDefaults.standard.set(mode.rawValue, forKey: "whisperMode")
+            message = ""
+        }
+    }
     @Published var active = Set<Engine>()
     @Published var ready = Set<Engine>()
     @Published var installing = Set<Engine>()
@@ -144,6 +178,7 @@ struct Pack: Decodable {
 final class VoicePipe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "OpenCoach.inference", qos: .userInitiated)
     private let lock = NSLock()
+    private let mode: WhisperMode
     private let kind: Engine
     private let directory: URL
     private var child: Process?
@@ -151,7 +186,8 @@ final class VoicePipe: @unchecked Sendable {
     private var reader: FileHandle?
     private var writer: FileHandle?
 
-    init(_ kind: Engine, directory: URL? = nil) {
+    init(_ kind: Engine, directory: URL? = nil, mode: WhisperMode = .original) {
+        self.mode = mode
         self.kind = kind
         self.directory = directory ?? kind.pack.location
     }
@@ -170,12 +206,19 @@ final class VoicePipe: @unchecked Sendable {
     private func launch(_ id: Int) throws {
         guard counter() == id else { throw VoiceError.stopped }
         if let p = child, p.isRunning { return }
-        try kind.pack.verify(directory)
         let p = Process()
-        p.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("VoiceWorker")
+        if mode == .original {
+            try kind.pack.verify(directory)
+            p.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("VoiceWorker")
+            p.currentDirectoryURL = directory
+            p.arguments = [kind.rawValue]
+        } else {
+            guard kind == .whisper, WhisperMode.available else { throw VoiceError.invalid }
+            p.executableURL = WhisperMode.executable
+            p.currentDirectoryURL = URL(fileURLWithPath: "/")
+            p.arguments = [mode.rawValue]
+        }
         p.environment = ["LANG":"en_US.UTF-8"]
-        p.currentDirectoryURL = directory
-        p.arguments = [kind.rawValue]
         let input = Pipe(), output = Pipe()
         p.standardInput = input
         p.standardOutput = output
@@ -188,6 +231,11 @@ final class VoicePipe: @unchecked Sendable {
         writer = input.fileHandleForWriting
         reader = output.fileHandleForReading
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+    // Start warming the selected engine only after microphone consent.
+    func prepare() {
+        let id = counter()
+        queue.async { [self] in try? launch(id) }
     }
     private func receive(_ size: Int) throws -> Data {
         var result = Data()

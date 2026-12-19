@@ -166,7 +166,15 @@ struct EnginePanel: View {
         VStack(alignment: .leading, spacing: 9) {
             Divider()
             Text("本機語音").font(.headline)
-            ForEach(Engine.allCases, id: \.self) { e in
+            if WhisperMode.available {
+                Text("Whisper Tiny.en · 辨識").font(.caption)
+                Picker("推論模式", selection: $engines.mode) {
+                    ForEach(WhisperMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }.labelsHidden().accessibilityLabel("Whisper 推論模式")
+            }
+            ForEach(Engine.allCases.filter { $0 != .whisper || engines.mode == .original }, id: \.self) { e in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         Text(e.label).fontWeight(.medium)

@@ -71,6 +71,19 @@ func checkVoice(_ data: Catalog) async throws {
     let known = String(decoding: try await w.call(capture.input()), as: UTF8.self)
     guard known.lowercased().contains("after early nightfall") else { throw VoiceError.failed }
     print("PASS: Whisper reference audio")
+    if WhisperMode.available {
+        for mode in WhisperMode.allCases where mode != .original {
+            let pipe = VoicePipe(.whisper, mode: mode)
+            defer { pipe.cancel() }
+            pipe.prepare()
+            for _ in 0..<2 {
+                let value = try await pipe.call(capture.input())
+                let text = String(decoding: value, as: UTF8.self)
+                guard text.lowercased().contains("after early nightfall") else { throw VoiceError.failed }
+            }
+            print("PASS: bundled Whisper", mode.rawValue)
+        }
+    }
     let sentence = "Hello, my name is Alex. I would like a cup of coffee please."
     for coach in data.coaches {
         let voice = NativeAudio.ids[coach.id]!
