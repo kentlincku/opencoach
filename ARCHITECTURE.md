@@ -1,5 +1,7 @@
 # Architecture
 
+> 本頁描述現行實作。下一代設計見 [OpenCoach 原生架構設計](docs/proposals/native-core-architecture.md)，涵蓋原生 UI、Rust 核心、C/C++ 推論與分階段遷移。
+
 ## Principle
 
 Voice Practice 只有一套產品 UI；平台差異由 Runtime Adapter 吸收。
