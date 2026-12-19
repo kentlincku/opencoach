@@ -38,6 +38,8 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private let kokoro: VoicePipe
     private var monitor: InputMonitor?
     private var capture: Capture?
+    private var prepareAtEndpoint = false
+    private var warmingDuringASR = false
     let cache = VoiceCache()
     private var preview: Preview?
     private var playingPreview: Preview?
@@ -92,7 +94,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     init(whisper: VoicePipe = VoicePipe(.whisper), digital: DigitalRun? = nil) {
         self.digital = digital
         engines = Engines(store: digital?.store ?? .standard)
-        kokoro = VoicePipe(.kokoro, directory: digital?.model)
+        kokoro = VoicePipe(.kokoro, directory: digital?.model, traceBackend: digital != nil)
         self.whisper = whisper
         super.init()
         engines.onChange = { [weak self] engine in
@@ -226,8 +228,9 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         whisper.prepare()
     }
 
-    func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void) {
+    func listen(autoFinish: Bool, prepareReply: Bool, _ callback: @escaping (String, Bool, String?) -> Void) {
         stop()
+        prepareAtEndpoint = prepareReply
         received = callback
         let id = epoch
         let detector = autoFinish ? InputMonitor() : nil
@@ -333,6 +336,13 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         if let monitor, !monitor.heard { fail("未偵測到說話，請重新錄音或改用文字。"); return }
         timeout?.cancel()
         if let capture {
+            // Wait for a completed utterance. Start no model while the user
+            // is silent or still deciding whether to grant microphone access.
+            if prepareAtEndpoint && engines.active.contains(.kokoro) {
+                warmingDuringASR = true
+                digital?.mark("warmup")
+                warmVoice()
+            }
             self.capture = nil
             let id = epoch
             work = Task {
@@ -358,6 +368,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                     let send = received
                     received = nil
                     work = nil
+                    warmingDuringASR = false
                     digital?.mark("asr")
                     send?(text, true, nil)
                 } catch {
@@ -388,6 +399,11 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        prepareAtEndpoint = false
+        if warmingDuringASR {
+            warmingDuringASR = false
+            kokoro.cancel()
+        }
         dropPreview()
         playingPreview?.cancel()
         playingPreview = nil

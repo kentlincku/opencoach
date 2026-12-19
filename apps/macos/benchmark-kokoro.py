@@ -19,13 +19,13 @@ PHRASES = [
 ]
 
 
-def measure(worker, model):
+def measure(worker, model, phrases=PHRASES):
     start = time.monotonic()
     p = subprocess.Popen([str(Path(worker).resolve()), "kokoro"], cwd=model,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     times, frames, hashes = [], [], []
     try:
-        for text in PHRASES:
+        for text in phrases:
             p.stdin.write(struct.pack("<III", len(text), 3, 98) + text)
             p.stdin.flush()
             size, = struct.unpack("<I", p.stdout.read(4))
@@ -55,4 +55,12 @@ def measure(worker, model):
 
 
 if __name__ == "__main__":
-    print(json.dumps(measure(*sys.argv[1:])), flush=True)
+    if sys.argv[1:2] == ['--compare-first']:
+        previous, current, directory = sys.argv[2:]
+        texts = [b"That's great, Alex!", b"Great question!", b"Where are you from?"]
+        for i in range(6):
+            for name, path in ([('base', previous), ('new', current)][::1 if i % 2 == 0 else -1]):
+                r = measure(path, directory, texts)
+                print(json.dumps(dict(r, mode=name, trial=i)), flush=True)
+    else:
+        print(json.dumps(measure(*sys.argv[1:])), flush=True)

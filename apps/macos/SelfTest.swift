@@ -283,7 +283,7 @@ private final class TurnProbe: PracticeAudio {
     func releaseModels() {}
     func warmVoice() { warms += 1 }
     func discardWarmup() {}
-    func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void) {
+    func listen(autoFinish: Bool, prepareReply: Bool, _ callback: @escaping (String, Bool, String?) -> Void) {
         precondition(autoFinish)
         starts += 1
         capturing = true

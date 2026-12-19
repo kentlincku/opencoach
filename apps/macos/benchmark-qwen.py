@@ -85,9 +85,12 @@ def run(exe, archive, root, server, name, mode, pipeline=None):
 
 
 if __name__ == '__main__':
-    compare = sys.argv[-1] in ('--compare-stream', '--compare-cache')
+    engine = len(sys.argv) == 7 and sys.argv[-2] == '--compare-engine'
+    compare = engine or sys.argv[-1] in ('--compare-stream', '--compare-cache')
     kinds = ['previous', 'tuned'] if sys.argv[-1] == '--compare-cache' else ['serial', 'stream']
-    exe, archive, directory, pid = sys.argv[1:-1] if compare else sys.argv[1:]
+    exe, archive, directory, pid = sys.argv[1:5] if compare else sys.argv[1:]
+    if engine:
+        kinds = ['before', 'after']
     root = pathlib.Path(directory)
     if not any(v[0] == 'splash' for v in tree(int(pid), 'Splash').values()):
         raise ValueError('Expected the local Splash listener PID with its inference process')
@@ -96,10 +99,17 @@ if __name__ == '__main__':
         run(exe, archive, root, int(pid), 'fixtures', 'metal')
         for n in range(1, 5):
             for kind in (kinds if n % 2 else kinds[::-1]):
-                run(exe, archive, root, int(pid), f'{n}-{kind}', 'metal', '--' + kind)
+                binary = sys.argv[-1] if engine and kind == 'before' else exe
+                run(binary, archive, root, int(pid), f'{n}-{kind}', 'metal',
+                    '--stream' if engine else '--' + kind)
             pair = [json.loads((root / f'{n}-{kind}' / 'report.json').read_text())
                     for kind in kinds]
             for i, (a, b) in enumerate(zip(pair[0]['turns'], pair[1]['turns'])):
+                if engine:
+                    if a['transcript'] != b['transcript'] or a['model'] != b['model']:
+                        raise ValueError('Different prompt or model')
+                    if any(x['events'].get('cacheHits', 0) for x in [a, b]):
+                        raise ValueError('Cached audio is not a first synthesis')
                 matched = (a['answer'] == b['answer'] and a['events']['segments'] == b['events']['segments'])
                 print('pair', n, 'turn', i+1, 'same answer and segments', matched, flush=True)
         sys.exit(0)

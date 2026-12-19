@@ -178,3 +178,24 @@ Kokoro 合成成功並通過驗證的 PCM 片段限本次練習使用，依模�
 report.json 中 replay 記錄重播，sameTextControl 記錄額外的同句對照。cacheHits 為命中片段數，缺少即零。identicalPCM 比較每個送入播放器的原始 Float32 片段，identicalRender 另比較 AVAudioEngine 無聲渲染輸出。match 為 Whisper 回聽單字命中率。首次新句與重複句的效益需分開解讀。
 
 數位測試在每一段音訊完全排空後使用新的離線渲染引擎。這可避免接續極快的重播片段時，已排空的節點因預讀插入靜音。每段輸出與原始 PCM 必須逐位元組相等，快取全部命中時也會核對重播與首次渲染的完整輸出相等。實體播放仍使用同一個持續運作的佇列，連續緩衝的離線驗證另見 `--check-stream`。
+
+## 0.11.0 Kokoro 原生推論
+
+使用 Qwen4、Whisper 和 Kokoro 自動朗讀時，結束收音後就開始準備 Kokoro，與轉錄重疊。尚未產生文字時只啟動工作階段。若轉錄取消或失敗，停止這次準備。原有模型逐檔驗證、沙箱、記憶體壓力控制及回覆驗證仍適用。手動結束錄音時也會啟動準備。
+
+僅 Kokoro 的桌面工作階段採用 ORT_ENABLE_BASIC 並停用權重預打包，維持停用忙等。執行緒採線上 CPU 數的一半向上取整，上限由 8 改為 5，查詢失敗採 3。對測試機測得的取捨未必適用其他機器。ORT 版本及模型權重未變。新的 C++ 介接在準備時開啟 voices.bin，核對長度及 54 × 510 × 256 的模型配置。每段只取該音色及長度所需的 256 個 Float32 數值，串行推論結束前保持有效。檔案仍須先通過全檔驗證，資料不符時拒絕載入。不同模型布局須先調整介接。
+
+在專案根目錄使用 0.11 與 0.10 解壓後的主程式，啟動本機 Splash，設定下列路徑後重測。請指定尚未存在的輸出目錄。
+
+```sh
+server_pid="$(/usr/sbin/lsof -nP -t -iTCP:8001 -sTCP:LISTEN)"
+python3 apps/macos/benchmark-qwen.py "$new_exe" kokoro-int8-multi-lang-v1_0.tbz ./engine-01 "$server_pid" --compare-engine "$old_exe"
+```
+
+每版四次，每次兩輪，交錯順序為 AB、BA、AB、BA，使用同一對輸入 WAV。測試選擇 Whisper Metal 和 Splash 串流，驗證實際取用預合成音訊，遇到重播快取命中即失敗。以 previewPCM 減 previewStart 量測首次合成等待，以 firstPCM 減 endpoint 表示判停後至可送播。新版日誌列出模型目錄校驗時間。另可直接啟動已簽署的 VoiceWorker 進行相同短句比較，使用 kokoro-timing 代替 kokoro 可在 stderr 讀到 ready 訊號，stdin 與 stdout 不變。程序初始化時間不包含 App 的模型目錄驗證。
+
+固定短句驗證可在兩版已簽署且完整的 App 中執行。使用已核對 models.json 的 Kokoro 解壓目錄，各啟動六個新程序，每次第一句包含程序與模型啟動，第二和第三句測量同一程序後續推論。程序啟動前未清除系統檔案快取，沒有使用 App 的片段快取或重播。
+
+```sh
+python3 apps/macos/benchmark-kokoro.py --compare-first "$old_worker" "$new_worker" "$model_dir"
+```

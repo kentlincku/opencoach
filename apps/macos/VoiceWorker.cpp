@@ -62,9 +62,9 @@ static const SherpaOnnxOfflineTts *kokoro() {
     c.model.kokoro.data_dir = "espeak-ng-data";
     c.model.kokoro.length_scale = 1;
     c.model.provider = "cpu";
-    // Use up to half of the online CPUs, capped at the measured setting.
+    // The short-segment benchmark favored five threads for CPU cost.
     const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    c.model.num_threads = cpus > 0 ? int(std::min(8L, (cpus + 1) / 2)) : 3;
+    c.model.num_threads = cpus > 0 ? int(std::min(5L, (cpus + 1) / 2)) : 3;
     c.max_num_sentences = 1;
     c.silence_scale = 1;
     return SherpaOnnxCreateOfflineTts(&c);
@@ -73,8 +73,10 @@ static const SherpaOnnxOfflineTts *kokoro() {
 int main(int argc, char **argv) {
     if (argc != 2 || !isolate()) return 2;
     const auto *asr = whisper(argv[1]);
-    const auto *tts = !strcmp(argv[1],"kokoro") ? kokoro() : nullptr;
+    const bool timing = !strcmp(argv[1], "kokoro-timing");
+    const auto *tts = (timing || !strcmp(argv[1], "kokoro")) ? kokoro() : nullptr;
     if (!asr && !tts) return 3;
+    if (timing) std::fputs("ready\n", stderr);
     pollfd input{STDIN_FILENO, POLLIN, 0};
     while (poll(&input, 1, 60000) > 0) {
         uint32_t h[3];

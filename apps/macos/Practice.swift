@@ -75,7 +75,7 @@ protocol PracticeAudio: AnyObject {
     func releaseModels()
     func stop()
     func finish()
-    func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void)
+    func listen(autoFinish: Bool, prepareReply: Bool, _ callback: @escaping (String, Bool, String?) -> Void)
     func play(_ text: String, coach: Coach, ended: @escaping () -> Void)
 }
 extension PracticeAudio {
@@ -230,7 +230,7 @@ final class Practice: ObservableObject {
         let token = cycle
         recording = true
         warning = ""
-        audio.listen(autoFinish: autoFinish || continuous) { [weak self] text, final, error in
+        audio.listen(autoFinish: autoFinish || continuous, prepareReply: mode == .qwen && readAloud) { [weak self] text, final, error in
             guard let self, self.cycle == token, self.recording else { return }
             if !text.isEmpty { self.draft = text }
             if final {

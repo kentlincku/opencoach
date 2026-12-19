@@ -322,7 +322,12 @@ final class VoicePipe: @unchecked Sendable {
         retire()
         let p = Process()
         if mode == .original {
+            let before = ProcessInfo.processInfo.systemUptime
             try kind.pack.verify(directory)
+            if traceBackend && kind == .kokoro {
+                let elapsed = ProcessInfo.processInfo.systemUptime - before
+                fputs("Kokoro verified ms=\(elapsed * 1000)\n", stderr)
+            }
             p.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("VoiceWorker")
             p.currentDirectoryURL = directory
             p.arguments = [kind.rawValue]
