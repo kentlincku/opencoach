@@ -59,7 +59,7 @@ def run(exe, archive, root, server, name, mode, pipeline=None):
         e = turn['events']
         if not e['asr'] <= e['llm'] <= e['firstPCM'] <= e['rendered'] <= e['reopened']:
             raise ValueError('Out of order playback')
-        if pipeline == '--stream' and not (
+        if pipeline in ('--stream', '--previous', '--tuned') and not (
             report['cancelledPreview'] and e['previewStart'] < e['llm'] <= e['previewAccepted']
             <= e['previewUsed'] <= e['firstPCM'] and e['previewPCM'] <= e['previewUsed']
         ):
@@ -85,7 +85,8 @@ def run(exe, archive, root, server, name, mode, pipeline=None):
 
 
 if __name__ == '__main__':
-    compare = sys.argv[-1] == '--compare-stream'
+    compare = sys.argv[-1] in ('--compare-stream', '--compare-cache')
+    kinds = ['previous', 'tuned'] if sys.argv[-1] == '--compare-cache' else ['serial', 'stream']
     exe, archive, directory, pid = sys.argv[1:-1] if compare else sys.argv[1:]
     root = pathlib.Path(directory)
     if not any(v[0] == 'splash' for v in tree(int(pid), 'Splash').values()):
@@ -94,10 +95,10 @@ if __name__ == '__main__':
     if compare:
         run(exe, archive, root, int(pid), 'fixtures', 'metal')
         for n in range(1, 5):
-            for kind in (['serial', 'stream'] if n % 2 else ['stream', 'serial']):
+            for kind in (kinds if n % 2 else kinds[::-1]):
                 run(exe, archive, root, int(pid), f'{n}-{kind}', 'metal', '--' + kind)
             pair = [json.loads((root / f'{n}-{kind}' / 'report.json').read_text())
-                    for kind in ['serial', 'stream']]
+                    for kind in kinds]
             for i, (a, b) in enumerate(zip(pair[0]['turns'], pair[1]['turns'])):
                 matched = (a['answer'] == b['answer'] and a['events']['segments'] == b['events']['segments'])
                 print('pair', n, 'turn', i+1, 'same answer and segments', matched, flush=True)

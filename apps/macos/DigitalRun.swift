@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 
 // The CLI replaces only the two hardware edges. The input goes through the
 // production tap; completion is delivered after the last frame is rendered.
@@ -9,6 +10,7 @@ final class DigitalRun {
     let start = ProcessInfo.processInfo.systemUptime
     var inputs = [URL]()
     var opens = 0
+    var originals = [[Data]]()
     var replies = [Data]()
     var failure: String?
     var events = [[String: Double]]()
@@ -18,6 +20,10 @@ final class DigitalRun {
     init(store: UserDefaults, model: URL) {
         self.store = store
         self.model = model
+    }
+    func hit() {
+        guard !events.isEmpty else { return }
+        events[events.count - 1]["cacheHits", default: 0] += 1
     }
     func mark(_ key: String) {
         guard !events.isEmpty else { return }
@@ -43,6 +49,7 @@ final class DigitalRun {
     }
     func beginReply() {
         mark("llm")
+        originals.append([])
         replies.append(Data())
     }
     func render(_ pcm: AVAudioPCMBuffer, through player: SentencePlayer, lead: Double,
@@ -52,6 +59,9 @@ final class DigitalRun {
             mark("firstPCM")
             events[index]["plannedLead"] = lead
         }
+        guard let x = pcm.floatChannelData?[0] else { throw VoiceError.failed }
+        let input = Data(bytesNoCopy: x, count: Int(pcm.frameLength)*4, deallocator: .none)
+        originals[index].append(Data(SHA256.hash(data: input)))
         try player.enqueue(pcm, played: {})
         guard let buffer = AVAudioPCMBuffer(pcmFormat: player.engine.manualRenderingFormat,
                                             frameCapacity: 4096) else { throw VoiceError.failed }
@@ -83,7 +93,7 @@ func checkQwen(_ catalog: Catalog) async throws {
     let args = CommandLine.arguments
     guard args.count >= 4, args[1] == "--e2e-qwen", WhisperMode.available else { throw VoiceError.invalid }
     var options = Array(args.dropFirst(4))
-    let comparison = ["--serial", "--stream"].contains(options.last ?? "") ? options.removeLast() : nil
+    let comparison = ["--serial", "--stream", "--previous", "--tuned"].contains(options.last ?? "") ? options.removeLast() : nil
     var mode = WhisperMode.cpu
     var fixtures: URL?
     if options.first == "--whisper" {
@@ -130,7 +140,9 @@ func checkQwen(_ catalog: Catalog) async throws {
     audio.engines.active = [.kokoro]
     let p = Practice(catalog, store: store, audio: audio) { _,_ in throw VoiceError.invalid }
     if let comparison {
-        p.useStreaming = comparison == "--stream"
+        p.useStreaming = comparison != "--serial"
+        p.eagerBoundaries = comparison != "--previous"
+        audio.cache.enabled = comparison != "--previous"
         p.qwenTemperature = 0
     }
     defer { p.stop(); audio.releaseModels() }
@@ -183,6 +195,48 @@ func checkQwen(_ catalog: Catalog) async throws {
                       "readback": heard, "inputMatch": inputScore, "outputMatch": score,
                       "audioSeconds": Double(pcm.frameLength)/24000, "events": run.events[i]])
     }
+    var replay = [String: Double]()
+    var control = [String: Double]()
+    let compareCache = comparison == "--previous" || comparison == "--tuned"
+    if compareCache {
+        func measureReplay() async throws -> [String: Double] {
+            run.events.append([:])
+            p.play(p.target)
+            let limit = ProcessInfo.processInfo.systemUptime + 60
+            while p.playing && run.failure == nil && ProcessInfo.processInfo.systemUptime < limit {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            guard !p.playing, run.failure == nil, run.replies.count == 3, run.opens == 3 else {
+                print("Replay failed", run.failure ?? "", run.replies.count, run.opens)
+                throw VoiceError.failed
+            }
+            let rendered = run.replies.removeLast()
+            let raw = run.originals.removeLast()
+            var result = run.events.removeLast()
+            result["cacheBytes"] = Double(audio.cache.bytes)
+            result["identicalPCM"] = raw == run.originals[1] ? 1 : 0
+            result["identicalRender"] = rendered == run.replies[1] ? 1 : 0
+            let capture = Capture(rate: 24000)!
+            capture.append(try NativeAudio.buffer(rendered))
+            let heard = String(decoding: try await asr.call(capture.input()), as: UTF8.self)
+            let score = coach_v1_score(p.target, heard)
+            result["match"] = Double(score)
+            print("REPLAY", result, heard)
+            guard score >= 65, let total = result["segments"], total > 0 else { throw VoiceError.failed }
+            if !audio.cache.enabled {
+                guard result["cacheHits"] == nil else { throw VoiceError.failed }
+            } else if result["cacheHits"] == total {
+                guard raw == run.originals[1] else { throw VoiceError.failed }
+            }
+            return result
+        }
+        replay = try await measureReplay()
+        if comparison == "--tuned" {
+            audio.cache.enabled = false
+            control = try await measureReplay()
+            audio.cache.enabled = true
+        }
+    }
     p.complete()
     let restored = Practice(catalog, store: store)
     guard restored.done.contains(catalog.lessons[0].id), restored.unlocked(catalog.lessons[1]) else { throw VoiceError.failed }
@@ -195,8 +249,9 @@ func checkQwen(_ catalog: Catalog) async throws {
     guard !p.playing, !p.busy, !p.recording, run.opens == 3, run.replies.count == 2,
           p.lines.count == 5 else { throw VoiceError.failed }
     var cancelledPreview = false
-    if comparison == "--stream" {
+    if comparison == "--stream" || compareCache {
         p.reset(catalog.lessons[0], catalog.coaches[0], .qwen)
+        guard audio.cache.bytes == 0 else { throw VoiceError.failed }
         p.draft = turns[0]["transcript"] as? String ?? ""
         run.onPreview = { [weak p] in
             Task { @MainActor in
@@ -212,10 +267,10 @@ func checkQwen(_ catalog: Catalog) async throws {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         try await Task.sleep(nanoseconds: 1_000_000_000)
-        guard cancelledPreview, !p.playing, !p.busy, !p.recording, p.lines.count == 1,
+        guard cancelledPreview, audio.cache.bytes == 0, !p.playing, !p.busy, !p.recording, p.lines.count == 1,
               run.replies.count == 2, run.opens == 3 else { throw VoiceError.failed }
     }
-    let report: [String: Any] = ["cancelledPreview": cancelledPreview, "turns": turns, "input": fixtures == nil ? "Kokoro Adam WAV" : "fixed WAV",
+    let report: [String: Any] = ["replay": replay, "sameTextControl": control, "cancelledPreview": cancelledPreview, "turns": turns, "input": fixtures == nil ? "Kokoro Adam WAV" : "fixed WAV",
         "pipeline": comparison ?? "default", "uptimeOrigin": run.start, "backend": mode.rawValue, "asr": "Whisper Tiny.en Q8 " + mode.title,
         "tts": "Kokoro Heart", "render": "AVAudioEngine offline", "opens": run.opens,
         "cancelledWithoutPlayback": true, "restoredProgress": true]

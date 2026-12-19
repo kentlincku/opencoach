@@ -38,6 +38,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private let kokoro: VoicePipe
     private var monitor: InputMonitor?
     private var capture: Capture?
+    let cache = VoiceCache()
     private var preview: Preview?
     private var playingPreview: Preview?
     func previewVoice(_ text: String, coach: Coach) {
@@ -52,14 +53,21 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             let prior = batch.jobs.last
             let speed = batch.speed
             batch.parts.append(part)
-            batch.jobs.append(Task { [kokoro, digital] in
+            batch.jobs.append(Task { [kokoro, digital, cache] in
                 if let prior { _ = try await prior.value }
                 try Task.checkCancellation()
                 if first {
                     digital?.mark("previewStart")
                     digital?.onPreview?()
                 }
-                let pcm = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
+                let key = VoiceCache.Key(part, sid, speed)
+                let pcm: Data
+                if let hit = cache.lookup(key) {
+                    pcm = hit
+                    digital?.hit()
+                } else {
+                    pcm = try await kokoro.call(key.text, voice: sid, speed: speed)
+                }
                 try Task.checkCancellation()
                 if first { digital?.mark("previewPCM") }
                 return pcm
@@ -76,6 +84,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         if engines.active.contains(.kokoro) { kokoro.prepare() }
     }
     func releaseModels() {
+        cache.clear()
         whisper.cancel()
         kokoro.cancel()
     }
@@ -88,6 +97,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         super.init()
         engines.onChange = { [weak self] engine in
             guard let self else { return }
+            if engine == .kokoro { self.cache.clear() }
             if engine == .kokoro && self.stream == nil { self.dropPreview(); self.kokoro.cancel() }
             if engine != .kokoro && self.work == nil && !self.capturing { self.whisper.cancel() }
         }
@@ -139,7 +149,9 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             digital?.mark("previewAccepted")
         } else { prepared?.cancel() }
         var firstJob = true
-        stream = KokoroStream(text, synthesize: { [kokoro] part in
+        let generation = cache.generation
+        stream = KokoroStream(text, synthesize: { [kokoro, cache] part in
+            let key = VoiceCache.Key(part, sid, speed)
             if !jobs.isEmpty {
                 let job = jobs.removeFirst()
                 let first = firstJob
@@ -147,12 +159,21 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
                 if let pcm = try? await job.value {
                     try Task.checkCancellation()
                     let audio = try NativeAudio.buffer(pcm)
+                    cache.insert(pcm, for: key, generation: generation)
                     if first { digital?.mark("previewUsed") }
                     return audio
                 }
             }
-            let data = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
-            return try NativeAudio.buffer(data)
+            try Task.checkCancellation()
+            if let hit = cache.lookup(key) {
+                digital?.hit()
+                return try NativeAudio.buffer(hit)
+            }
+            let data = try await kokoro.call(key.text, voice: sid, speed: speed)
+            try Task.checkCancellation()
+            let audio = try NativeAudio.buffer(data)
+            cache.insert(data, for: key, generation: generation)
+            return audio
         }, enqueue: { pcm, lead, played in
             if let digital {
                 try digital.render(pcm, through: player, lead: lead, played: played)
