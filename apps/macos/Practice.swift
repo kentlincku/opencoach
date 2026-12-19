@@ -69,6 +69,7 @@ enum Mode: String, CaseIterable {
 protocol PracticeAudio: AnyObject {
     var engines: Engines { get }
     var capturing: Bool { get }
+    func previewVoice(_ text: String, coach: Coach)
     func warmVoice()
     func discardWarmup()
     func releaseModels()
@@ -76,6 +77,9 @@ protocol PracticeAudio: AnyObject {
     func finish()
     func listen(autoFinish: Bool, _ callback: @escaping (String, Bool, String?) -> Void)
     func play(_ text: String, coach: Coach, ended: @escaping () -> Void)
+}
+extension PracticeAudio {
+    func previewVoice(_ text: String, coach: Coach) {}
 }
 extension Speech: PracticeAudio {}
 
@@ -99,6 +103,8 @@ final class Practice: ObservableObject {
     @Published var hasModel = false
     @Published private(set) var host = QwenHost.splash
     private(set) var replyModel: String?
+    var useStreaming = true
+    var qwenTemperature = 0.2
     var usable: Bool { mode != .chat || hasModel }
     func switchHost(_ host: QwenHost) {
         guard self.host != host else { return }
@@ -258,6 +264,16 @@ final class Practice: ObservableObject {
         if readAloud { audio.warmVoice() }
         let apple = generate
         let selected = mode == .qwen ? host : nil
+        let temperature = qwenTemperature
+        let token = cycle
+        var offer: (@MainActor @Sendable (String) -> Void)?
+        if useStreaming, selected == .splash, readAloud, audio.engines.active.contains(.kokoro) {
+            offer = { [weak self] prefix in
+                guard let self, self.cycle == token, self.busy, !Task.isCancelled else { return }
+                self.audio.previewVoice(prefix, coach: self.coach)
+            }
+        }
+        let preview = offer
         replyModel = nil
         task = Task { [weak self] in
             do {
@@ -265,7 +281,7 @@ final class Practice: ObservableObject {
                 var model: String?
                 func infer(_ instructions: String, _ prompt: String) async throws -> String {
                     if let selected {
-                        let response = try await selected.reply(instructions, prompt)
+                        let response = try await selected.reply(instructions, prompt, temperature: temperature, preview: preview)
                         model = response.model
                         return response.choices[0].message.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
@@ -274,6 +290,7 @@ final class Practice: ObservableObject {
                 var answer = try await infer(instructions, prompt)
                 try Task.checkCancellation()
                 if !coach_v1_english(answer) {
+                    self?.audio.discardWarmup()
                     answer = try await infer(instructions, prompt + "\nRewrite in English only: " + answer)
                 }
                 try Task.checkCancellation()

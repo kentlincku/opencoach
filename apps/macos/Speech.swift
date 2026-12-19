@@ -17,6 +17,17 @@ private func captureTap(_ capture: Capture, _ monitor: InputMonitor?,
     monitoredTap(monitor, { capture.append($0) }, finish)
 }
 
+// One turn only. VoicePipe serializes inference; at most two segments can be
+// speculative. No buffer reaches a player before the final response is accepted.
+@MainActor
+private final class Preview {
+    let voice, speed: UInt32
+    var parts = [String]()
+    var jobs = [Task<Data, Error>]()
+    init(_ voice: UInt32, _ speed: UInt32) { self.voice = voice; self.speed = speed }
+    func cancel() { for job in jobs { job.cancel() } }
+}
+
 @MainActor
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     let engines: Engines
@@ -27,6 +38,40 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private let kokoro: VoicePipe
     private var monitor: InputMonitor?
     private var capture: Capture?
+    private var preview: Preview?
+    private var playingPreview: Preview?
+    func previewVoice(_ text: String, coach: Coach) {
+        guard engines.active.contains(.kokoro),
+              let sid = NativeAudio.ids[coach.voiceID ?? coach.id] else { return }
+        let batch = preview ?? Preview(sid, UInt32((coach.rate * 100).rounded()))
+        preview = batch
+        let parts = SpeechSegments.split(text)
+        guard parts.starts(with: batch.parts) else { return }
+        for part in parts.prefix(2).dropFirst(batch.parts.count) {
+            let first = batch.parts.isEmpty
+            let prior = batch.jobs.last
+            let speed = batch.speed
+            batch.parts.append(part)
+            batch.jobs.append(Task { [kokoro, digital] in
+                if let prior { _ = try await prior.value }
+                try Task.checkCancellation()
+                if first {
+                    digital?.mark("previewStart")
+                    digital?.onPreview?()
+                }
+                let pcm = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
+                try Task.checkCancellation()
+                if first { digital?.mark("previewPCM") }
+                return pcm
+            })
+        }
+    }
+    private func dropPreview() {
+        guard let batch = preview else { return }
+        preview = nil
+        batch.cancel()
+        kokoro.cancel()
+    }
     func warmVoice() {
         if engines.active.contains(.kokoro) { kokoro.prepare() }
     }
@@ -34,7 +79,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         whisper.cancel()
         kokoro.cancel()
     }
-    func discardWarmup() { kokoro.releaseIdle() }
+    func discardWarmup() { dropPreview(); kokoro.releaseIdle() }
     init(whisper: VoicePipe = VoicePipe(.whisper), digital: DigitalRun? = nil) {
         self.digital = digital
         engines = Engines(store: digital?.store ?? .standard)
@@ -43,7 +88,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         super.init()
         engines.onChange = { [weak self] engine in
             guard let self else { return }
-            if engine == .kokoro && self.stream == nil { self.kokoro.cancel() }
+            if engine == .kokoro && self.stream == nil { self.dropPreview(); self.kokoro.cancel() }
             if engine != .kokoro && self.work == nil && !self.capturing { self.whisper.cancel() }
         }
     }
@@ -67,6 +112,8 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private var ended: (() -> Void)?
 
     func play(_ text: String, coach: Coach, ended: @escaping () -> Void) {
+        let prepared = preview
+        preview = nil
         stop()
         self.ended = ended
         guard coach_v1_english(text) else {
@@ -84,7 +131,26 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         let player = SentencePlayer(offline: digital != nil)
         playback = player
         let speed = UInt32((coach.rate * 100).rounded())
+        var jobs = [Task<Data, Error>]()
+        if let prepared, prepared.voice == sid, prepared.speed == speed,
+           SpeechSegments.split(text).starts(with: prepared.parts) {
+            playingPreview = prepared
+            jobs = prepared.jobs
+            digital?.mark("previewAccepted")
+        } else { prepared?.cancel() }
+        var firstJob = true
         stream = KokoroStream(text, synthesize: { [kokoro] part in
+            if !jobs.isEmpty {
+                let job = jobs.removeFirst()
+                let first = firstJob
+                firstJob = false
+                if let pcm = try? await job.value {
+                    try Task.checkCancellation()
+                    let audio = try NativeAudio.buffer(pcm)
+                    if first { digital?.mark("previewUsed") }
+                    return audio
+                }
+            }
             let data = try await kokoro.call(Data(part.utf8), voice: sid, speed: speed)
             return try NativeAudio.buffer(data)
         }, enqueue: { pcm, lead, played in
@@ -98,6 +164,7 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
             self.playback?.stop()
             self.playback = nil
             self.stream = nil
+            self.playingPreview = nil
             if let remaining {
                 self.engines.message = "Kokoro 合成中斷，剩餘內容改用系統語音。"
                 self.systemPlay(remaining, coach)
@@ -299,6 +366,9 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        dropPreview()
+        playingPreview?.cancel()
+        playingPreview = nil
         epoch = UUID()
         monitor = nil
         if capture != nil || work != nil {

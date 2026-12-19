@@ -35,11 +35,13 @@ def tree(pid, label):
     return result
 
 
-def run(exe, archive, root, server, name, mode):
+def run(exe, archive, root, server, name, mode, pipeline=None):
     out = root / name
     cmd = [exe, '--e2e-qwen', archive, out, '--whisper', mode]
     if name != 'fixtures':
         cmd.append(root / 'fixtures')
+    if pipeline:
+        cmd.append(pipeline)
     log = root / (name + '.log')
     samples = []
     with log.open('x') as stream:
@@ -51,6 +53,19 @@ def run(exe, archive, root, server, name, mode):
     if p.returncode:
         raise RuntimeError(log.read_text())
     report = json.loads((out / 'report.json').read_text())
+    if pipeline and report['pipeline'] != pipeline:
+        raise ValueError('Unexpected pipeline')
+    for turn in report['turns']:
+        e = turn['events']
+        if not e['asr'] <= e['llm'] <= e['firstPCM'] <= e['rendered'] <= e['reopened']:
+            raise ValueError('Out of order playback')
+        if pipeline == '--stream' and not (
+            report['cancelledPreview'] and e['previewStart'] < e['llm'] <= e['previewAccepted']
+            <= e['previewUsed'] <= e['firstPCM'] and e['previewPCM'] <= e['previewUsed']
+        ):
+            raise ValueError('Preview not consumed or cancellation failed')
+        if pipeline == '--serial' and 'previewStart' in e:
+            raise ValueError('Unexpected preview')
     expected = 'Whisper ready CoreML=%d Metal=%d' % (mode in ('coreml','both'), mode in ('metal','both'))
     ready = [s for s in log.read_text().splitlines() if s.startswith('Whisper ready')]
     if ready != [expected] or report['backend'] != mode:
@@ -70,11 +85,23 @@ def run(exe, archive, root, server, name, mode):
 
 
 if __name__ == '__main__':
-    exe, archive, directory, pid = sys.argv[1:]
+    compare = sys.argv[-1] == '--compare-stream'
+    exe, archive, directory, pid = sys.argv[1:-1] if compare else sys.argv[1:]
     root = pathlib.Path(directory)
     if not any(v[0] == 'splash' for v in tree(int(pid), 'Splash').values()):
         raise ValueError('Expected the local Splash listener PID with its inference process')
     root.mkdir()
+    if compare:
+        run(exe, archive, root, int(pid), 'fixtures', 'metal')
+        for n in range(1, 5):
+            for kind in (['serial', 'stream'] if n % 2 else ['stream', 'serial']):
+                run(exe, archive, root, int(pid), f'{n}-{kind}', 'metal', '--' + kind)
+            pair = [json.loads((root / f'{n}-{kind}' / 'report.json').read_text())
+                    for kind in ['serial', 'stream']]
+            for i, (a, b) in enumerate(zip(pair[0]['turns'], pair[1]['turns'])):
+                matched = (a['answer'] == b['answer'] and a['events']['segments'] == b['events']['segments'])
+                print('pair', n, 'turn', i+1, 'same answer and segments', matched, flush=True)
+        sys.exit(0)
     for n, order in enumerate(['c', 'cgbm', 'gmcb', 'mbgc', 'bcmg']):
         for key in order:
             mode = dict(c='cpu', g='coreml', m='metal', b='both')[key]

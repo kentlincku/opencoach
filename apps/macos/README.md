@@ -156,3 +156,13 @@ python3 apps/macos/benchmark-qwen.py "$exe" kokoro-int8-multi-lang-v1_0.tbz ./co
 ```
 
 fixtures 先產生一組 WAV 並暖機，排除於統計。四組順序交錯，每個後端各占一次第一至第四順位。每個 App 程序完成兩輪、回聽、進度與取消測試。程式核對後端啟動訊息和測試音檔。記憶體原始資料每列是系統 uptime、App 程序樹、Splash 程序樹。各 PID 依序記錄名稱、RSS 位元組與 physical footprint 位元組。以 report.json 的 uptimeOrigin 加上第一輪 listen 至第二輪 reopened 界定對話區間。先在每個取樣點加總各程序，再對時間取峰值。RSS 可能重複計入共享頁，footprint 也不代表整機或獨立 GPU 的用量。
+
+## 0.9.0 Qwen4 串流與 Kokoro 分句預合成
+
+選擇 Splash 的「Qwen4 本機」並啟用 Kokoro 與自動朗讀時，App 會要求 SSE 串流回覆。偵測到下一個單字並確認句界後，可按順序預合成最多兩段。縮寫、小數及尚無後文的片段等待更多文字。若回答只有一句，仍可在全文驗證後正常合成。oMLX、系統語音或純文字沿用完整回答流程。
+
+串流每個事件都核對請求識別碼和模型，須有 stop 與 [DONE]。所有預合成音訊均留在記憶體。全文通過英文檢查、輪次確認、音色和語速以及分段文字比對後，才可送往原有播放佇列。中斷、生成錯誤或語言修正會丟棄未確認的音訊。串流失敗時不自動改用其他模型或重送。
+
+將上一節 benchmark-qwen.py 指令最後加上 `--compare-stream`，並指定全新量測目錄。固定 Whisper Metal 和同一組 WAV，先以一般設定暖機，再以溫度 0 交錯測試四組，每組兩次各含兩輪。測試用 CLI 可在 `--whisper metal` 和選用的音檔目錄後加上 `--serial` 或 `--stream`。一般使用維持溫度 0.2。串流組在原有取消測試之外也會在預合成啟動後取消一次。
+
+report.json 的時間以秒表示。previewStart 為開始預合成，previewPCM 為首段預合成傳回，previewAccepted 表示最終分段與預合成相符，previewUsed 表示實際採用首段預合成音訊。llm 是完整回答通過檢查後進入播放管線，firstPCM 是第一段可交給離線播放器的時間。以 firstPCM 減 endpoint 比較可送播延遲，另加 plannedLead 可估計播放排程等待。完整渲染耗時以 rendered 減 endpoint 計算。此數據不含實體輸出。測量時亦應核對兩流程的回答和分句，生成內容不同會影響比較。

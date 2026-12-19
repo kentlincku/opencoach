@@ -22,6 +22,32 @@ func selfTest(_ data: Catalog) async {
         }
     }
     print("PASS: Qwen4 response identity, completion, content and bounds")
+    precondition(SpeechSegments.confirmed("Hello Dr. B", after: 0) == nil)
+    precondition(SpeechSegments.confirmed("I paid 3.50 today! N", after: 0) == "I paid 3.50 today!")
+    precondition(SpeechSegments.confirmed("Hi! N", after: 1) == nil)
+    func event(_ delta: String, _ reason: String = "null", _ id: String = "one") -> String {
+        "data: {\"id\":\"\(id)\",\"model\":\"\(QwenHost.canonical)\",\"choices\":[{\"index\":0,\"delta\":{\(delta)},\"finish_reason\":\(reason)}]}\r\n\r\n"
+    }
+    let begin = event(#""role":"assistant","content":"Hello!""#)
+    let next = event(#""content":" Nice to meet you.""#)
+    let finish = event("", #""stop""#) + "data: [DONE]\n\n"
+    func replay(_ source: String) throws -> [String] {
+        var stream = QwenEvents(host: .splash)
+        var emitted = [String]()
+        for b in source.utf8 {
+            if let prefix = try stream.push(b) { emitted.append(prefix) }
+        }
+        _ = try stream.result()
+        return emitted
+    }
+    precondition((try? replay(begin + next + finish)) == ["Hello!"])
+    for invalid in [begin + next, begin + "data: [DONE]\n", begin + next + event("", #""length""#) + finish,
+                    begin + event("", "null", "two") + finish, begin + next + finish + next,
+                    begin + event(#""content":"<thi""#) + event(#""content":"nk>""#) + finish,
+                    begin.replacingOccurrences(of: QwenHost.canonical, with: "wrong") + finish] {
+        precondition((try? replay(invalid)) == nil)
+    }
+    print("PASS: streamed boundaries, identity, truncation, completion and split think tags")
     var attempts = 0
     let p = Practice(data, store: store) { instructions, prompt in
         precondition(instructions.contains(data.coaches[1].name))

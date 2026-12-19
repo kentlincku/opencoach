@@ -12,6 +12,7 @@ final class DigitalRun {
     var replies = [Data]()
     var failure: String?
     var events = [[String: Double]]()
+    var onPreview: (() -> Void)?
     var onOpening: (() -> Void)?
 
     init(store: UserDefaults, model: URL) {
@@ -81,7 +82,8 @@ final class DigitalRun {
 func checkQwen(_ catalog: Catalog) async throws {
     let args = CommandLine.arguments
     guard args.count >= 4, args[1] == "--e2e-qwen", WhisperMode.available else { throw VoiceError.invalid }
-    let options = Array(args.dropFirst(4))
+    var options = Array(args.dropFirst(4))
+    let comparison = ["--serial", "--stream"].contains(options.last ?? "") ? options.removeLast() : nil
     var mode = WhisperMode.cpu
     var fixtures: URL?
     if options.first == "--whisper" {
@@ -127,6 +129,10 @@ func checkQwen(_ catalog: Catalog) async throws {
     let audio = Speech(whisper: asr, digital: run)
     audio.engines.active = [.kokoro]
     let p = Practice(catalog, store: store, audio: audio) { _,_ in throw VoiceError.invalid }
+    if let comparison {
+        p.useStreaming = comparison == "--stream"
+        p.qwenTemperature = 0
+    }
     defer { p.stop(); audio.releaseModels() }
     p.reset(catalog.lessons[0], catalog.coaches[0], .qwen)
     if options == ["--omlx"] { p.switchHost(.omlx) }
@@ -188,8 +194,29 @@ func checkQwen(_ catalog: Catalog) async throws {
     try await Task.sleep(nanoseconds: 1_000_000_000)
     guard !p.playing, !p.busy, !p.recording, run.opens == 3, run.replies.count == 2,
           p.lines.count == 5 else { throw VoiceError.failed }
-    let report: [String: Any] = ["turns": turns, "input": fixtures == nil ? "Kokoro Adam WAV" : "fixed WAV",
-        "uptimeOrigin": run.start, "backend": mode.rawValue, "asr": "Whisper Tiny.en Q8 " + mode.title,
+    var cancelledPreview = false
+    if comparison == "--stream" {
+        p.reset(catalog.lessons[0], catalog.coaches[0], .qwen)
+        p.draft = turns[0]["transcript"] as? String ?? ""
+        run.onPreview = { [weak p] in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                guard let p, p.busy else { return }
+                p.stop()
+                cancelledPreview = true
+            }
+        }
+        p.submit()
+        let limit = ProcessInfo.processInfo.systemUptime + 30
+        while p.busy && ProcessInfo.processInfo.systemUptime < limit {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        guard cancelledPreview, !p.playing, !p.busy, !p.recording, p.lines.count == 1,
+              run.replies.count == 2, run.opens == 3 else { throw VoiceError.failed }
+    }
+    let report: [String: Any] = ["cancelledPreview": cancelledPreview, "turns": turns, "input": fixtures == nil ? "Kokoro Adam WAV" : "fixed WAV",
+        "pipeline": comparison ?? "default", "uptimeOrigin": run.start, "backend": mode.rawValue, "asr": "Whisper Tiny.en Q8 " + mode.title,
         "tts": "Kokoro Heart", "render": "AVAudioEngine offline", "opens": run.opens,
         "cancelledWithoutPlayback": true, "restoredProgress": true]
     try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])

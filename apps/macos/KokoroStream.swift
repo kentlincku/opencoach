@@ -20,6 +20,16 @@ enum SpeechSegments {
         return true
     }
 
+    // A following word disambiguates abbreviations, decimals and split punctuation.
+    static func confirmed(_ text: String, after count: Int) -> String? {
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count > 1, let i = words.indices.dropLast().last(where: {
+            terminal(words[$0], before: words[$0 + 1])
+        }) else { return nil }
+        let prefix = words[...i].joined(separator: " ")
+        return split(prefix).count > count ? prefix : nil
+    }
+
     static func split(_ text: String) -> [String] {
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
         var parts = [String]()
