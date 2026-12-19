@@ -1,0 +1,18 @@
+@@ -37 +37,5 @@
+-    auto model_buf = ReadFile(config.kokoro.model);
++    // The desktop worker has a verified model directory. Load by path so
++    // the full ONNX buffer need not coexist with the optimized graph.
++    sess_opts_.AddConfigEntry("session.intra_op.allow_spinning", "0");
++    sess_ = std::make_unique<Ort::Session>(
++        env_, config.kokoro.model.c_str(), sess_opts_);
+@@ -39,2 +43 @@
+-    Init(model_buf.data(), model_buf.size(), voices_buf.data(),
+-         voices_buf.size());
++    Init(nullptr, 0, voices_buf.data(), voices_buf.size());
+@@ -108,2 +111,4 @@
+-    sess_ = std::make_unique<Ort::Session>(env_, model_data, model_data_length,
+-                                           sess_opts_);
++    if (!sess_) {
++      sess_ = std::make_unique<Ort::Session>(env_, model_data,
++                                             model_data_length, sess_opts_);
++    }

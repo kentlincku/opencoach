@@ -34,7 +34,7 @@ Apple Silicon、macOS 13.4 以上可選。側欄的兩個下載鍵各自獨立�
 
 ### 重現與驗證
 
-建置會下載固定 SHA-256 的 sherpa-onnx 1.12.29，僅保留 arm64 的 C API 與 ONNX Runtime 1.23.2。可透過 SHERPA_ARCHIVE 指向已下載的封存檔。來源與授權見 Licenses 及 models.json。以下無頭檢查不會詢問麥克風權限。準備 models.json 的兩個封存檔，以各自 folder 加 .tbz 命名，另取 Whisper 封存檔內 test_wavs/0.wav。
+建置會下載固定 SHA-256 的 sherpa-onnx 1.12.29 靜態元件、對應原始碼與 ONNX Runtime 1.23.2。可透過 SHERPA_STATIC_ARCHIVE、SHERPA_SOURCE_ARCHIVE、ORT_ARCHIVE 指向三份已下載的封存檔。舊的 SHERPA_ARCHIVE 共用函式庫封存檔無法替代靜態元件。來源與授權見 Licenses 及 models.json。以下無頭檢查不會詢問麥克風權限。準備 models.json 的兩個封存檔，以各自 folder 加 .tbz 命名，另取 Whisper 封存檔內 test_wavs/0.wav。
 
 ```sh
 exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
@@ -103,3 +103,14 @@ exe=".build/mac-native/OpenCoach Native.app/Contents/MacOS/OpenCoach"
 播放及預取合計通常兩段。已有兩段時，若剩餘音訊低於下一段預估合成時間的 1.5 倍加 80 毫秒（門檻至多 4 秒），可提前合成第三段。含合成中的工作最多三段。這些參數是經驗值，4 秒是判斷門檻，實際音訊長度仍依句子而異。若合成持續慢於播放，仍可能有空檔。
 
 沿用上述兩條驗證指令。0.5.0 的 --check-stream 改為交替執行 FIXED（0.4 的兩段上限、立即起播）及 ADAPT（自適應），各三輪。ready 為各段 PCM 就緒時間，onset 是首段就緒加上排程緩衝，predictedGap 是依音訊長度估計的空檔。peakBytes 統計已排程且模擬播放尚未結束的 Float32 單聲道完整緩衝區，未計入工作程序、IPC、裝置或整個 App 記憶體。另有獨立離線渲染銜接測試。這些數據不含實際喇叭延遲。
+
+## 0.6.0 Kokoro CPU 與工作階段
+
+- VoiceWorker 啟動時讀取線上邏輯 CPU 數。Kokoro 使用其一半（向上取整，上限 8，查詢失敗用 3）。8 是本機測試後的上限，其他硬體仍需個別驗證。Whisper 維持原來的 3。ORT 實際排程可能不同於設定值。
+- 只修改 Kokoro 的桌面模型載入路徑。由 ORT 直接開啟沙箱內已驗證的模型，工作階段建立後才讀音色。保留 CPU arena 與 memory pattern 預設值，停用算子內執行緒忙等。未變更權重、音色、IPC、下載雜湊或沙箱。
+- 上游 C API 未提供這些工作階段設定。建置用 kokoro-session.patch 修改固定版上游的一個 C++ 檔，先連結該物件再連結其餘靜態元件，仍共用一份動態 ORT。初次建置需要約 454 MiB 的語音相依封存檔。建議使用全新建置目錄，避免舊共用函式庫殘留。使用本機預覽版前無須重抓模型。
+- 比較時以相同已驗證的解壓縮模型目錄，交替呼叫兩版簽署後的 worker。每次啟動新程序。第一句含程序及模型初始化，接著測四句。cpu 是五句與程序啟停累積的使用者及核心 CPU 秒數，peakMiB 是 macOS wait4 記錄的單一子程序峰值 RSS。PCM 雜湊供觀察，跨執行不保證相同。避免在推論比較時同步建置。
+
+```sh
+python3 apps/macos/benchmark-kokoro.py "OpenCoach Native.app/Contents/MacOS/VoiceWorker" /path/to/kokoro-int8-multi-lang-v1_0
+```

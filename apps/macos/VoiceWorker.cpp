@@ -5,6 +5,7 @@
 #include <sandbox.h>
 #include <unistd.h>
 #include <poll.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -53,7 +54,9 @@ static const SherpaOnnxOfflineTts *kokoro() {
     c.model.kokoro.data_dir = "espeak-ng-data";
     c.model.kokoro.length_scale = 1;
     c.model.provider = "cpu";
-    c.model.num_threads = 3;
+    // Use up to half of the online CPUs, capped at the measured setting.
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    c.model.num_threads = cpus > 0 ? int(std::min(8L, (cpus + 1) / 2)) : 3;
     c.max_num_sentences = 1;
     c.silence_scale = 1;
     return SherpaOnnxCreateOfflineTts(&c);
