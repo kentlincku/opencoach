@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   ios-verify:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -69,9 +69,9 @@ jobs:
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -ne 0 ]; then
-            # This runner uses Xcode 15's xcresulttool JSON interface. Extraction
+            # Xcode 16 and later need --legacy for this xcresulttool JSON interface. Extraction
             # may fail if the runner crashed before creating a result bundle.
-            if ! xcrun xcresulttool get --path "$RUNNER_TEMP/opencoach-ios.xcresult" --format json > "$RUNNER_TEMP/opencoach-ios-result.json" 2> "$RUNNER_TEMP/opencoach-ios-result-error.log"; then
+            if ! xcrun xcresulttool get --path "$RUNNER_TEMP/opencoach-ios.xcresult" --format json --legacy > "$RUNNER_TEMP/opencoach-ios-result.json" 2> "$RUNNER_TEMP/opencoach-ios-result-error.log"; then
               printf '%s\n' 'xcresult extraction failed; preserving xcodebuild failure and summarizing its log.'
             fi
             if ! output=$(node scripts/summarize-ios-test-failure.mjs "$RUNNER_TEMP/opencoach-xcodebuild.log" "$RUNNER_TEMP/opencoach-ios-result.json"); then
