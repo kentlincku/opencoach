@@ -34,4 +34,6 @@ test('emoji, skin tones, ZWJ sequences, keycaps and flags never reach TTS', () =
 test('plain English text, digits and punctuation are preserved', () => {
   assert.equal(clean("It's 3 o'clock — let's order 2 lattes, please!"), "It's 3 o'clock — let's order 2 lattes, please!");
   assert.equal(clean('Price #1 *bold* [note] ok'), 'Price 1 ok');
+  assert.equal(clean('Try saying **I really like it** instead of **I very like it**.'), 'Try saying I really like it instead of I very like it.');
+  assert.equal(clean('Here are two tips:\n1. First, take a deep breath.\n2. Speak slowly.'), 'Here are two tips: First, take a deep breath. Speak slowly.');
 });

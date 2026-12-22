@@ -94,7 +94,7 @@ def preflight(text: str) -> EnglishPreflight:
         else:
             if not (re.fullmatch(r"[A-Za-z]+(?:'[A-Za-z]+)*(?:-[A-Za-z]+(?:'[A-Za-z]+)*)*", run)
                     or re.fullmatch(r'(?:[A-Za-z]\.){2,}', run)
-                    or run in ('%', '&', '@', '/', '+')):
+                    or run in ('%', '&', '@', '+')):
                 raise BackendInputError('UNSUPPORTED_ENGLISH_TOKEN')
             ordinary.append((start,end,run))
     if letters > 256:

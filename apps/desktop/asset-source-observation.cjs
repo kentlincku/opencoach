@@ -38,8 +38,12 @@ function validateSource(value) {
        value.qualificationScope===(hybrid ? 'DARWIN_KERNEL_NO_FORK_RUNTIME_V1' : 'R55_FIRST_PARTY_FIXED_GRAPH')
        : ['windows-tree','leader-only'].includes(value.coverage))) throw Error('ASSET_OBSERVATION_SCHEMA');
  positive(value.pid);
- const roles=['runtime','sttRoot','onnxModel','onnxVoices'];
- if (!Array.isArray(value.assets)||value.assets.length!==4) throw Error('ASSET_OBSERVATION_SCHEMA');
+ // A hybrid launch may bind recognition only (the synthesis pack is optional); any other
+ // launch binds all four. No other shape is accepted, and roles stay in fixed order.
+ // The two-asset form exists only for the macOS (darwin-owned-handles) launch.
+ const recognitionOnly=hybrid && darwin && Array.isArray(value.assets) && value.assets.length===2;
+ const roles=recognitionOnly ? ['runtime','sttRoot'] : ['runtime','sttRoot','onnxModel','onnxVoices'];
+ if (!Array.isArray(value.assets)||value.assets.length!==roles.length) throw Error('ASSET_OBSERVATION_SCHEMA');
  value.assets.forEach((a,i)=>{
   if (hybrid) {
    exact(a,['role','sourceKind','manifestDigest',...(i===0 ? [] : ['identity']),

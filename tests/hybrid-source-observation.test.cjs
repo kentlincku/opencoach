@@ -131,3 +131,44 @@ test('v3 reader retains HMAC/challenge protection for a schema-valid substituted
     assert.equal(observation.authenticatedSource(source, identity), true);
   } finally { consumer.dispose(); }
 });
+
+// Optional synthesis pack (macOS): a hybrid launch may bind recognition only.
+test('v3 accepts the recognition-only shape: exactly runtime then sttRoot', () => {
+  const value = hybrid();
+  value.assets = value.assets.slice(0, 2);
+  assert.doesNotThrow(() => observation.validateSource(value));
+});
+
+for (const [name, mutate] of [
+  ['recognition-only with a synthesis role in place of sttRoot', value => { value.assets = [value.assets[0], value.assets[2]]; }],
+  ['recognition-only with the roles reversed', value => { value.assets = [value.assets[1], value.assets[0]]; }],
+  ['two raw models and no runtime', value => { value.assets = [value.assets[1], value.assets[2]]; }],
+  ['a lone runtime asset', value => { value.assets = [value.assets[0]]; }],
+  ['three assets (partial synthesis binding)', value => { value.assets = value.assets.slice(0, 3); }],
+  ['five assets', value => { value.assets.push({...value.assets[3]}); }],
+]) {
+  test(`v3 rejects ${name}`, () => {
+    const value = hybrid(); mutate(value);
+    assert.throws(() => observation.validateSource(value), /ASSET_OBSERVATION_SCHEMA/);
+  });
+}
+
+test('v3 recognition-only shape is refused outside the darwin-owned-handles launch', () => {
+  for (const coverage of ['leader-only', 'windows-tree']) {
+    const value = hybrid(coverage);
+    value.assets = value.assets.slice(0, 2);
+    assert.throws(() => observation.validateSource(value), /ASSET_OBSERVATION_SCHEMA/);
+  }
+});
+
+test('v1 and v2 ZIP observations never accept the two-asset shape', () => {
+  for (const version of [1, 2]) {
+    const value = hybrid(version === 2 ? 'darwin-owned-handles' : 'leader-only');
+    value.version = version;
+    if (version === 2) value.qualificationScope = 'R55_FIRST_PARTY_FIXED_GRAPH';
+    value.assets = value.assets.slice(0, 2).map(asset => ({role: asset.role, manifestDigest: asset.manifestDigest,
+      archiveSha256: hash(`synthetic ZIP ${asset.role}`), treeDigest: asset.treeDigest,
+      fileCount: asset.fileCount, totalBytes: asset.totalBytes, sourceGeneration: `g-${hash(`ZIP generation ${asset.role}`)}`}));
+    assert.throws(() => observation.validateSource(value), /ASSET_OBSERVATION_SCHEMA/);
+  }
+});

@@ -1200,14 +1200,21 @@ async function launchPackagedRuntime() {
       ? selectedSttModel({ preference: readPreference(app.getPath('userData')), language: 'en',
         allowed: nativeModelCatalog.sttChoices, defaultId: defaultSttModelId(nativeModelCatalog.sttChoices) })
       : { modelId: null, source: 'default' };
-    const effective = resolveEffectiveBindings(trust, stt.modelId);
+    const full = resolveEffectiveBindings(trust, stt.modelId);
+    // On macOS the synthesis (TTS) pack is optional: without it, bind recognition only and
+    // let the renderer fall back to system speech. Elsewhere every bound pack is required.
+    const ttsInstalled = Object.entries(full).filter(([role]) => role !== 'sttRoot')
+      .every(([, binding]) => nativeModelStates.get(binding.modelId)?.state === 'installed');
+    const omitTts = process.platform === 'darwin' && !ttsInstalled;
+    const effective = omitTts ? Object.freeze({ sttRoot: full.sttRoot }) : full;
     launchedBindings = effective;
     hybridBoundModelIds.clear();
     for (const binding of Object.values(effective)) hybridBoundModelIds.add(binding.modelId);
-    // Only the selected STT pack and the TTS pack must be installed.
+    // Every pack that this launch binds must be installed (the selected STT pack, plus the
+    // TTS pack unless it is optional and absent).
     const required = [...new Set(Object.values(effective).map(binding => binding.modelId))];
     if (required.some(id => nativeModelStates.get(id)?.state !== 'installed')) throw new Error('NATIVE_MODELS_NOT_INSTALLED');
-    bundle = prepareHybridVoiceAssets(nativeRuntime, modelManager, { sttModelId: stt.modelId });
+    bundle = prepareHybridVoiceAssets(nativeRuntime, modelManager, { sttModelId: stt.modelId, omitTts });
   } else bundle = prepareVoiceAssets(runtimeManager, modelManager);
   ownedAssetPreparations.add(bundle);
   let client;

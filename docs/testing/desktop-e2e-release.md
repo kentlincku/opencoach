@@ -23,7 +23,7 @@ Pass 條件：
 
 ## 2. Cross-platform CI（Task 6）
 
-矩陣：`ubuntu-latest`、`windows-latest`、`macos-14`，固定 Node 與 Python 3.11。
+矩陣：`ubuntu-latest`、`windows-latest`、`macos-26`，固定 Node 與 Python 3.11。
 
 一般 CI 只執行：
 

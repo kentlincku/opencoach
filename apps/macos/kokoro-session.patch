@@ -1,0 +1,57 @@
+@@ -7,0 +8 @@
++#include <fstream>
+@@ -37,4 +38,12 @@
+-    auto model_buf = ReadFile(config.kokoro.model);
+-    auto voices_buf = ReadFile(config.kokoro.voices);
+-    Init(model_buf.data(), model_buf.size(), voices_buf.data(),
+-         voices_buf.size());
++    // The native worker verifies the pack before launch. Avoid constructing
++    // an extra full model buffer and a second, packed copy of the weights.
++    sess_opts_.AddConfigEntry("session.intra_op.allow_spinning", "0");
++    sess_opts_.AddConfigEntry("session.disable_prepacking", "1");
++    sess_opts_.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
++    sess_ = std::make_unique<Ort::Session>(
++        env_, config.kokoro.model.c_str(), sess_opts_);
++    voices_.open(config.kokoro.voices, std::ios::binary | std::ios::ate);
++    if (!voices_ || voices_.tellg() != std::streampos(54 * 510 * 256 * sizeof(float))) {
++      SHERPA_ONNX_EXIT(-1);
++    }
++    Init(nullptr, 0, nullptr, static_cast<size_t>(voices_.tellg()));
+@@ -80 +89,17 @@
+-    /*const*/ float *p = styles_.data() + sid * dim0 * dim1 + len * dim1;
++    if (sid < 0 || sid >= num_speakers || len < 0) {
++      SHERPA_ONNX_EXIT(-1);
++    }
++    const size_t offset = (static_cast<size_t>(sid) * dim0 + len) * dim1;
++    std::array<float, 256> row;
++    float *p;
++    if (voices_.is_open()) {
++      // The desktop pipe is serial. Keep a single verified file open, and
++      // keep the selected style row alive through the synchronous Run call.
++      voices_.seekg(offset * sizeof(float), std::ios::beg);
++      if (!voices_.read(reinterpret_cast<char *>(row.data()), sizeof(row))) {
++        SHERPA_ONNX_EXIT(-1);
++      }
++      p = row.data();
++    } else {
++      p = styles_.data() + offset;
++    }
+@@ -108,2 +133,4 @@
+-    sess_ = std::make_unique<Ort::Session>(env_, model_data, model_data_length,
+-                                           sess_opts_);
++    if (!sess_) {
++      sess_ = std::make_unique<Ort::Session>(env_, model_data,
++                                             model_data_length, sess_opts_);
++    }
+@@ -177,0 +205,9 @@
++    if (voices_.is_open()) {
++      // Pinned multilingual v1.0 model only. Reject incompatible layouts.
++      if (style_dim_[0] != 510 || style_dim_[2] != 256 ||
++          meta_data_.num_speakers != 54) {
++        SHERPA_ONNX_EXIT(-1);
++      }
++      meta_data_.max_token_len = style_dim_[0];
++      return;
++    }
+@@ -223,0 +260 @@
++  std::ifstream voices_;

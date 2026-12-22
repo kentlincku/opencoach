@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>OpenCoach</string>
+<key>CFBundleIdentifier</key><string>com.kentlin.opencoach.native.preview</string>
+<key>CFBundleName</key><string>OpenCoach Native</string>
+<key>CFBundleDisplayName</key><string>OpenCoach Native</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>0.11.0</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSMicrophoneUsageDescription</key><string>按下錄音後，使用麥克風進行英語對話或跟讀。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>只使用裝置端英語辨識，無法使用時請改用文字。</string>
+</dict></plist>

@@ -1,0 +1,21 @@
+OpenCoach Native local engineering preview
+The optional speech worker uses the arm64 slices from
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.12.29
+sherpa-onnx (Apache-2.0), ONNX Runtime 1.23.2 (MIT).
+https://github.com/microsoft/onnxruntime/tree/v1.23.2
+The speech stack uses eSpeak NG (GPL-3.0-or-later).
+https://github.com/espeak-ng/espeak-ng
+Model files download separately. The manifest pins specific release archives.
+Whisper Tiny.en (MIT) https://github.com/openai/whisper
+Kokoro-82M v1.0 (Apache-2.0) https://huggingface.co/hexgrad/Kokoro-82M
+See accompanying license texts. This local preview is not a public release.
+
+The accelerated preview includes whisper.cpp v1.9.6 (MIT) and Whisper Tiny.en
+with Q8_0 GGML weights and a separate Core ML encoder.
+https://github.com/ggml-org/whisper.cpp/tree/v1.9.6
+https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1
+
+OpenCoach Native 0.6.0 links sherpa-onnx static components and builds its
+Kokoro model adapter with local changes for file-based ORT session creation
+and CPU thread scheduling. The original source is sherpa-onnx v1.12.29,
+sherpa-onnx/csrc/offline-tts-kokoro-model.cc. See kokoro-session.patch.

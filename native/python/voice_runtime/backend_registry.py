@@ -148,6 +148,8 @@ class BackendRegistry:
                 "selectedStt": "fake",
                 "selectedTts": "fake",
                 "ready": True,
+                "sttReady": True,
+                "ttsReady": True,
                 "degradedReason": None,
                 "executionProvider": None,
             }
@@ -166,6 +168,10 @@ class BackendRegistry:
             "selectedStt": self.selected_stt,
             "selectedTts": self.selected_tts,
             "ready": ready,
+            # Per-capability readiness: speech recognition does not wait for the
+            # optional synthesis pack. `ready` keeps its original "both usable" meaning.
+            "sttReady": self.selected_stt is not None,
+            "ttsReady": self.selected_tts is not None,
             "degradedReason": None if ready else "BACKEND_UNAVAILABLE",
             "executionProvider": self._execution_provider(),
         }

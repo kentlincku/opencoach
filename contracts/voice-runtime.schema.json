@@ -32,6 +32,8 @@
     "selectedStt": { "type": ["string", "null"] },
     "selectedTts": { "type": ["string", "null"] },
     "ready": { "type": "boolean" },
+    "sttReady": { "type": "boolean" },
+    "ttsReady": { "type": "boolean" },
     "degradedReason": { "type": ["string", "null"] },
     "fake": { "type": "boolean" },
     "capabilities": {

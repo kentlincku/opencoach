@@ -933,6 +933,7 @@
 <script src="./runtime/llm-provider-contract.js"></script>
 <script src="./runtime/electron-runtime.js"></script>
 <script src="./runtime/create-runtime.js"></script>
+<script src="./runtime/native-voice-readiness.js"></script>
 <script src="./runtime/language-policy.js"></script>
 <script src="./runtime/tts-preference.js"></script>
 <script src="./runtime/coach-profiles.js"></script>
@@ -1546,6 +1547,20 @@ function showVoiceStopFailure() {
     document.getElementById("btnText").textContent = "語音已鎖定";
     document.getElementById("micNotice").textContent = "⚠️ 無法確認語音已安全停止。請關閉 App 後重新開啟；不要重新開始錄音。";
 }
+let voiceReadinessChecking = false;
+// Read-only: a ready runtime is never blocked; failures to ask never block either.
+async function nativeVoiceBlockerMessage() {
+    const api = window.electronAPI;
+    if (!api || typeof api.nativeModelOverview !== "function") return null;
+    try {
+        let capabilities = null;
+        if (typeof api.runtimeHealth === "function") {
+            try { capabilities = VoiceRuntimeContract.normalizeRuntimeCapabilities(await api.runtimeHealth()); }
+            catch (_) { capabilities = null; }
+        }
+        return VoiceNativeReadiness.blockerMessage({ overview: await api.nativeModelOverview(), capabilities });
+    } catch (_) { return null; }
+}
 async function toggleConversation() {
     if (voiceUnloading || voiceRuntimeTransition) return;
     if (voiceStopFailed || voiceRuntime?.fault) { showVoiceStopFailure(); return; }
@@ -1561,6 +1576,19 @@ async function toggleConversation() {
     }
 
     if (voiceSpeechOwner || voicePermissionOwner?.epoch === voiceSessionEpoch) return;
+    // Native speech needs its models active at launch. Say so before recording instead of
+    // letting the user speak into a runtime that cannot transcribe.
+    if (voiceReadinessChecking) return;
+    voiceReadinessChecking = true;
+    let blocker = null;
+    try { blocker = await nativeVoiceBlockerMessage(); } finally { voiceReadinessChecking = false; }
+    if (blocker) {
+        document.getElementById("micNotice").textContent = blocker;
+        return;
+    }
+    // State may have changed while the readiness check was awaited.
+    if (voiceUnloading || voiceRuntimeTransition || voiceStopPromise || isRunning || isMediaRecording) return;
+    if (voiceStopFailed || voiceRuntime?.fault || voiceSpeechOwner || voicePermissionOwner?.epoch === voiceSessionEpoch) return;
     const authority = {};
     uiVoiceAuthority = authority;
     let settle;
@@ -1979,6 +2007,7 @@ function isRuntimeCancellation(error) {
 async function transcribeAudioBlob(audioBlob, owner = beginVoiceTurn("voice")) {
     if (!voiceTurnIsCurrent(owner)) return;
     document.getElementById("micNotice").textContent = "🧠 正在即時辨識您的語音...";
+    let failed = false;
     try {
         const runtime = voiceRuntime || await createVoiceRuntime();
         if (owner.runtime === null && owner.epoch === voiceSessionEpoch && voiceTurnOwner === owner && runtime === voiceRuntime) owner.runtime = runtime;
@@ -2001,11 +2030,25 @@ async function transcribeAudioBlob(audioBlob, owner = beginVoiceTurn("voice")) {
             stopConversation(); return;
         }
         if (!voiceTurnIsCurrent(owner) || isRuntimeCancellation(error)) return;
+        failed = true;
         console.warn("Voice runtime transcription failed:", error);
     }
 
     if (!voiceTurnIsCurrent(owner)) return;
-    document.getElementById("micNotice").textContent = "💡 未辨識到聲音，請再說一次或直接在下方打字！";
+    // Tell "recognised nothing" apart from "recognition could not run" so a missing model
+    // or a failed runtime is never reported as silence.
+    let notice = "💡 未辨識到聲音，請再說一次或直接在下方打字！";
+    try {
+        const nativeRuntime = voiceRuntime?.kind === "electron" ? voiceRuntime : null;
+        notice = VoiceNativeReadiness.transcriptionFailureMessage({
+            runtimeKind: voiceRuntime?.kind || null, failed,
+            capabilities: nativeRuntime ? await nativeRuntime.capabilities() : null,
+            overview: nativeRuntime && typeof window.electronAPI?.nativeModelOverview === "function"
+                ? await window.electronAPI.nativeModelOverview() : null,
+        });
+    } catch (_) { /* keep the generic message */ }
+    if (!voiceTurnIsCurrent(owner)) return;
+    document.getElementById("micNotice").textContent = notice;
     updateCoachUI("idle");
 }
 
@@ -2528,7 +2571,9 @@ function cleanTextForTTS(text) {
     if (!text) return "";
     const displayCleaned = text
         .replace(/\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{E000}-\u{F8FF}\u{FE00}-\u{FE0F}\u{200D}\u{20E3}]/gu, "")
-        .replace(/\*[^*]*\*/g, "")
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        .replace(/^[ \t]*(?:[-*+\u2022]|\d+[.)])[ \t]+/gm, "")
+        .replace(/\*[^*\n]+\*/g, "")
         .replace(/\[[^\]]*\]/g, "")
         .replace(/[#*_~`^>]/g, "")
         .replace(/\.{2,}/g, ", ")
@@ -4851,7 +4896,7 @@ async function initApp() {
         if (!current(initializedRuntime)) return;
         const capabilities = await initializedRuntime.capabilities();
         if (!current(initializedRuntime)) return;
-        const nativeTtsReady = initializedRuntime.kind === "electron" && capabilities.ready && capabilities.selectedTts;
+        const nativeTtsReady = initializedRuntime.kind === "electron" && (capabilities.ttsReady ?? capabilities.ready) && capabilities.selectedTts;
         const useModelTts = window.VoiceTtsPreference.shouldUseModelTts({ mode: ttsMode, runtimeKind: initializedRuntime.kind });
         if (!current(initializedRuntime)) return;
         let idleTtsLabel = "系統語音";
